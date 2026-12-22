@@ -142,14 +142,26 @@ async def compact_sync(port, client, bridge):
         assert event["key"] == 5 and "reason" not in event and "detail" not in event
         bridge.codex.approvals.clear()
         bridge.codex.preview.clear()
-        change(status="completed")
+        change(status="completed", unread=True, desktopRead=False)
         w.write(line(dict(op="open", id="", suspend=True)))
         event = await read("completed")
         assert event["id"] == tid and event["turn"] == row["turn"] and "rows" not in event
-        w.write(line(dict(op="open", id=tid, sync=True)))
-        await read("list")
+        assert not event["desktopRead"]
+        # sync=True bypasses the cached rows. Supply a new receipt at the database boundary.
+        refreshed = {**bridge.chats, tid:dict(row, unread=False, desktopRead=True)}
+        with patch.object(bridge.db, "catalog", return_value=refreshed) as catalog:
+            w.write(line(dict(op="open", id=tid, sync=True)))
+            resumed = await read("list")
+            catalog.assert_called_once_with(bridge.codex.running)
+        bridge.last = float("inf")
+        assert next(v for v in resumed["rows"] if v["id"] == tid)["desktopRead"]
         assert (await read("page"))["revision"] > page["revision"]
         await read("usage")
+        # A receipt-only change must reach the list without replaying the completion or page.
+        for unread in (True, False):
+            change(unread=unread, desktopRead=not unread)
+            w.write(line(dict(op="follow", id=tid, enabled=False)))
+            assert (await read("rows"))["rows"] == [bridge.chats[tid]]
         print("Compact TLS: %d-byte delta, %d-byte completion, suspended list, approval, resume and idle ping"
               % (len(line(delta)), len(line(event))))
     finally:
@@ -213,6 +225,9 @@ async def check(tmp):
     home = Path(os.environ.get("CODEX_HOME", Path.home()/".codex"))
     bridge = Bridge(home, token, lambda msg: None)
     bridge.pin = fingerprint
+    # A previous receipt cannot clear a later turn when the history and state DBs update separately.
+    tid = next(iter(bridge.chats))
+    assert not bridge.db.catalog({tid:"a-new-turn"})[tid]["desktopRead"]
     await bridge.codex.connect()
     result = await bridge.codex.call("thread/list", limit=5, sortKey="updated_at",useStateDbOnly=True)
     assert "data" in result

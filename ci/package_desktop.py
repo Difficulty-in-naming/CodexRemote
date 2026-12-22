@@ -16,6 +16,8 @@ version = manifest.attrib["{http://schemas.android.com/apk/res/android}versionNa
 if f'VERSION = "{version}"' not in (src/"host/server.py").read_text("utf8"):
     sys.exit("Desktop and Android versions differ")
 mac = sys.platform == "darwin"
+if mac and platform.machine() != "arm64":
+    sys.exit("Build the Mac app on Apple Silicon with arm64 Python")
 if not mac and sys.platform != "win32":
     sys.exit("Build on Windows or macOS")
 
@@ -28,7 +30,7 @@ run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--windowed", *options, 
     "--exclude-module", "numpy", "--exclude-module", "cv2",
     "--exclude-module", "matplotlib", src/"host/desktop.py")
 
-target = "macOS-" + platform.machine() if mac else "Windows-x64"
+target = "macOS-arm64" if mac else "Windows-x64"
 archive = out / f"CodexRemote-{version}-{target}.zip"
 if mac:
     app = out / (name+".app")
@@ -45,7 +47,7 @@ if mac:
     exe = app/"Contents/MacOS"/name
     run("codesign", "--force", "--sign", "-", "--timestamp=none", app)
     run("codesign", "--verify", "--deep", "--strict", app)
-    run("lipo", exe, "-verify_arch", platform.machine())
+    run("lipo", exe, "-verify_arch", "arm64")
     run("ditto", "-c", "-k", "--keepParent", app, archive)
 else:
     exe = out / (name+".exe")

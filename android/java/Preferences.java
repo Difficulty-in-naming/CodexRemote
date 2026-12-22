@@ -1,6 +1,8 @@
 package studio.minigames.codexremote;
 
-import android.app.AlertDialog;
+import android.graphics.drawable.*;
+import android.view.*;
+import android.content.res.ColorStateList;
 import android.widget.*;
 import java.util.*;
 import org.json.*;
@@ -9,7 +11,8 @@ import static studio.minigames.codexremote.Views.*;
 final class Preferences {
     private final NativeUi ui;
     private final Main a;
-    private AlertDialog dialog;
+    private Views.Sheet dialog;
+    private LinearLayout prediction;
     private Switch notify,sound;
     private TextView predict,check,note,online,release;
     private Thread checking;
@@ -18,49 +21,150 @@ final class Preferences {
     private final Runnable timeout=()->status("请求超时，请重试");
     Preferences(NativeUi ui) { this.ui=ui; a=ui.a; }
 
+    private LinearLayout group() {
+        LinearLayout box=ui.column();
+        box.setBackground(ui.rounded(SURFACE,16));
+        ui.pad(box,16,1);
+        if (dialog.body.getChildCount()>0) ui.space(dialog.body,13);
+        dialog.body.addView(box,FILL,FIT);
+        return box;
+    }
+
+    private LinearLayout line(LinearLayout box,String label) {
+        LinearLayout row=ui.row();
+        row.setMinimumHeight(ui.dp(48));
+        if (!label.isEmpty()) ui.flex(row,ui.text(label,Math.max(14,ui.font),WHITE));
+        box.addView(row,FILL,FIT);
+        return row;
+    }
+
+    private Switch toggle(String name,boolean audio) {
+        Switch v=new Switch(a);
+        v.setShowText(false);
+        v.setText(name);
+        v.setTextColor(WHITE);
+        v.setTextSize(Math.max(14,ui.font));
+        v.setMinHeight(ui.dp(48));
+        v.setSwitchMinWidth(ui.dp(43));
+        float[] corners=new float[8];
+        Arrays.fill(corners,ui.dp(13));
+        ShapeDrawable track=new ShapeDrawable(new android.graphics.drawable.shapes.RoundRectShape(corners,null,null));
+        track.setIntrinsicHeight(ui.dp(25));
+        track.setPadding(ui.dp(3),0,ui.dp(3),0);
+        v.setTrackDrawable(track);
+        v.setTrackTintList(new ColorStateList(new int[][]{{android.R.attr.state_checked},{}},
+                new int[]{0xff168af3,0xff535358}));
+        GradientDrawable knob=ui.rounded(0xffffffff,10);
+        knob.setSize(ui.dp(19),ui.dp(19));
+        LayerDrawable thumb=new LayerDrawable(new Drawable[]{knob});
+        thumb.setLayerInset(0,0,ui.dp(3),0,ui.dp(3));
+        v.setThumbDrawable(thumb);
+        v.setThumbTintList(ColorStateList.valueOf(0xffffffff));
+        v.setSplitTrack(false);
+        v.setOnClickListener(button->{ a.setAlert(audio,v.isChecked()); refresh(); });
+        return v;
+    }
+
+    private void fontSettings() {
+        LinearLayout box=group(), top=line(box,""), controls=line(box,"");
+        top.addView(ui.text("字号",Math.max(14,ui.font),WHITE));
+        TextView points=ui.text("  "+ui.font,14,MUTED);
+        ui.flex(top,points);
+        SeekBar slider=new SeekBar(a);
+        slider.setContentDescription("字号");
+        slider.setMin(12);
+        slider.setMax(20);
+        slider.setProgress(ui.font);
+        slider.setProgressTintList(ColorStateList.valueOf(WHITE));
+        slider.setProgressBackgroundTintList(ColorStateList.valueOf(0xff535358));
+        slider.setThumbTintList(ColorStateList.valueOf(WHITE));
+        slider.setLayoutParams(new LinearLayout.LayoutParams(0,ui.dp(44),1));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onProgressChanged(SeekBar bar,int value,boolean user) {
+                points.setText("  "+value);
+                if (!bar.isPressed()) ui.resizeFont(value);
+            }
+            public void onStartTrackingTouch(SeekBar bar) {}
+            public void onStopTrackingTouch(SeekBar bar) { ui.resizeFont(bar.getProgress()); }
+        });
+        TextView reset=ui.button("恢复默认",()->slider.setProgress(14));
+        ui.pad(reset,0,0);
+        reset.setTextColor(0xffb7b7bc);
+        reset.setTextSize(14);
+        top.addView(reset);
+        for (int delta:new int[]{-1,1}) {
+            TextView step=ui.button("A",()->slider.setProgress(slider.getProgress()+delta));
+            step.setContentDescription(delta<0?"减小字号":"增大字号");
+            step.setTextSize(delta<0?13:23);
+            step.setTextColor(WHITE);
+            ui.pad(step,0,0);
+            step.setGravity(Gravity.CENTER_VERTICAL|(delta<0?Gravity.START:Gravity.END));
+            controls.addView(step,ui.dp(34),ui.dp(46));
+            if (delta<0) controls.addView(slider);
+        }
+    }
+
+    private TextView caption(LinearLayout box,String value) {
+        TextView label=ui.text(value,Math.max(13,ui.font-1),0xffb9b9bf);
+        label.setPadding(0,ui.dp(3),0,ui.dp(11));
+        lineHeight(label,1.52f);
+        label.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        ui.watch(label,s->label.setVisibility(s.isEmpty()?View.GONE:View.VISIBLE));
+        if (value.isEmpty()) label.setVisibility(View.GONE);
+        box.addView(label,FILL,FIT);
+        return label;
+    }
+
     void show() {
-        LinearLayout panel=ui.column(), size=ui.row();
-        TextView label=ui.text("字号  "+ui.font,15,WHITE);
-        ui.flex(size,label);
-        for (String key:new String[]{"−","＋","恢复默认"}) {
-            size.addView(ui.button(key,()->{
-                int n=key.equals("恢复默认")?14:ui.font+(key.equals("−")?-1:1);
-                ui.resizeFont(Math.min(20,Math.max(12,n)));
-                label.setText("字号  "+ui.font);
-            }));
+        if (dialog!=null) return;
+        dialog=ui.new Sheet("设置","完成",.90f);
+        fontSettings();
+        if (a.prefs.contains("code")) {
+            LinearLayout models=group();
+            prediction=line(models,"下一步预测");
+            predict=ui.text("",Math.max(13,ui.font-1),0xffcccccc);
+            predict.setSingleLine();
+            predict.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            prediction.addView(predict,new LinearLayout.LayoutParams(0,FIT,1.4f));
+            predict.setGravity(Gravity.END);
+            ui.space(prediction,5);
+            prediction.addView(ui.symbol(R.drawable.ic_chev,16,MUTED));
+            ui.click(prediction,this::choose);
+            caption(models,"每轮额外调用一次模型，使用低思考。点灰色箭头填入草稿，不会自动发送。");
         }
-        panel.addView(size);
-        predict=ui.button("下一步预测",this::choose);
-        panel.addView(predict);
-        panel.addView(ui.text("使用低思考，每轮额外调用一次模型。灰色箭头仅填入草稿。",13,MUTED));
-        notify=new Switch(a);
-        sound=new Switch(a);
-        notify.setText("完成与授权通知");
-        sound.setText("通知提示音");
-        for (Switch toggle:new Switch[]{notify,sound}) {
-            toggle.setMinHeight(ui.dp(48));
-            panel.addView(toggle);
-            toggle.setOnClickListener(v->{ a.setAlert(v==sound,toggle.isChecked()); refresh(); });
-        }
-        panel.addView(ui.button("系统通知设置",a::alertSettings));
-        note=ui.text("",13,MUTED);
-        panel.addView(note);
-        panel.addView(ui.text("当前版本 "+a.version()+(Update.preview(a)?" · 测试版":" · 正式版"),14,MUTED));
-        release=ui.text("",13,MUTED);
-        panel.addView(release);
+        LinearLayout alerts=group();
+        notify=toggle("完成与授权通知",false);
+        sound=toggle("通知提示音",true);
+        alerts.addView(notify,FILL,FIT);
+        ui.divider(alerts,0);
+        alerts.addView(sound,FILL,FIT);
+        ui.divider(alerts,0);
+        LinearLayout system=line(alerts,"系统通知设置");
+        system.addView(ui.symbol(R.drawable.ic_chev,17,MUTED));
+        ui.click(system,a::alertSettings);
+        note=caption(alerts,"");
+
+        LinearLayout version=group();
+        line(version,"当前版本").addView(ui.text(a.version()+(Update.preview(a)?" · 测试版":" · 正式版"),14,0xffb7b7bc));
+        ui.divider(version,0);
+        LinearLayout updates=line(version,"");
         online=ui.button("从 GitHub 检查更新",()->start(true));
         check=ui.button("从电脑检查更新",()->start(false));
-        panel.addView(online);
-        panel.addView(check);
+        for (TextView button:new TextView[]{check,online}) {
+            button.setTextSize(14);
+            ui.pad(button,0,4);
+            ui.flex(updates,button);
+        }
+        release=caption(version,"");
         if (a.prefs.contains("code")) {
-            LinearLayout connections=ui.row();
+            LinearLayout connections=line(group(),"");
             ui.flex(connections,ui.button("输入 IP 连接",()->ui.pairByIp(false)));
             ui.flex(connections,ui.button("CF 连接",()->ui.pairByIp(true)));
-            panel.addView(connections);
         }
-        dialog=ui.dialog("设置",panel);
+        dialog.show();
         dialog.setOnDismissListener(d->{
             dialog=null;
+            prediction=null;
             available="";
             ui.removeCallbacks(timeout);
             a.cancelDownload();
@@ -75,11 +179,19 @@ final class Preferences {
         notify.setChecked(a.alerts.enabled());
         sound.setChecked(a.alerts.sound() && !a.alerts.muted());
         sound.setEnabled(a.alerts.enabled());
+        sound.setAlpha(sound.isEnabled()?1f:.42f);
         note.setText(!a.alerts.allowed()?"系统通知已关闭":a.alerts.blocked()?"系统禁止了提醒":
                 a.alerts.sound() && a.alerts.muted()?"系统已将通知静音":"");
-        String id=ui.composer.predictionModel();
-        predict.setText("下一步预测  ·  "+(id.equals("off")?"关闭":id));
-        predict.setEnabled(ui.menu!=null && ui.canPredict);
+        if (prediction==null) return;
+        String id=ui.composer.predictionModel(), label=id;
+        JSONArray choices=array(ui.menu,"choices");
+        for (int i=0;i<choices.length();i++) {
+            JSONObject item=choices.optJSONObject(i);
+            if (id.equals(str(item,"id"))) label=str(item,"name");
+        }
+        prediction.setEnabled(ui.connected && ui.menu!=null && ui.canPredict);
+        prediction.setAlpha(prediction.isEnabled()?1f:.55f);
+        predict.setText(id.equals("off")?"关闭":label);
     }
     private void choose() {
         List<String> names=new ArrayList<>(), ids=new ArrayList<>();
@@ -92,13 +204,16 @@ final class Preferences {
                 ids.add(str(item,"id"));
             }
         }
-        new AlertDialog.Builder(a).setTitle("下一步预测").setSingleChoiceItems(names.toArray(new String[0]),
-                ids.indexOf(ui.composer.predictionModel()),(d,i)->{
-                    a.save("predictionModel",ids.get(i));
-                    refresh();
-                    ui.composer.update();
-                    d.dismiss();
-                }).show();
+        Views.Sheet picker=ui.new Sheet("下一步预测","取消",.78f);
+        for (int i=0;i<ids.size();i++) {
+            String id=ids.get(i);
+            picker.item(names.get(i),"",0,id.equals(ui.composer.predictionModel()),()->{
+                a.save("predictionModel",id);
+                refresh();
+                ui.composer.update();
+            });
+        }
+        picker.show();
     }
     private void start(boolean web) {
         if (!web && !ui.connected) { status("请先连接电脑。"); return; }
@@ -161,6 +276,9 @@ final class Preferences {
         online.setText("从 GitHub 检查更新");
         check.setText("从电脑检查更新");
         release.setText(message);
+        if (!message.isEmpty()) release.post(()->{
+            if (dialog!=null) release.requestRectangleOnScreen(new android.graphics.Rect(0,0,release.getWidth(),release.getHeight()));
+        });
     }
     void close() { if (dialog!=null) dialog.dismiss(); }
 }

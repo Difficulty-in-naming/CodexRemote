@@ -132,7 +132,7 @@ class History:
         chats = {}
         records = self.state.execute("""
           SELECT id, name, title, cwd, project_id, model, reasoning_effort, coalesce(recency_at,updated_at) AS stamp,
-                 first_unread_turn IS NOT NULL AS unread
+                 first_unread_turn IS NOT NULL AS unread, last_published_turn
           FROM threads LEFT JOIN thread_read_receipts ON thread_id=id
           WHERE archived=0 AND attached_thread_parent_id IS NULL
             AND source IN ('vscode','cli','appServer','app_server','unknown')
@@ -155,11 +155,14 @@ class History:
             if not (last or live or row["title"] or row["name"]):
                 continue
             state = last["status"] if last else ""
+            turn = live or (last["turn_id"] if last else "")
+            # A missing receipt or a receipt for the previous reply says nothing about this turn.
+            desktop_read = bool(turn and not row["unread"] and row["last_published_turn"] == turn)
             title = row["name"] or question(row["title"] or "") or "新聊天"
             chats[tid] = dict(id=tid, name=" ".join(title.split())[:120], project=key,
                               group=groups[key][0] if key in groups else "未归入项目",
                               at=row["stamp"], status="inProgress" if live else state, unread=bool(row["unread"]),
-                              turn=live or (last["turn_id"] if last else ""), mine=bool(live),
+                              desktopRead=desktop_read, turn=turn, mine=bool(live),
                               model=row["model"], effort=row["reasoning_effort"],
                               done=(last["completed_at"] or 0) if last else 0)
         return chats

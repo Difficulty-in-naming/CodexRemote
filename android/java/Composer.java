@@ -1,6 +1,6 @@
 package studio.minigames.codexremote;
 
-import android.app.AlertDialog;
+import android.graphics.drawable.LayerDrawable;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.view.*;
@@ -13,31 +13,45 @@ import static studio.minigames.codexremote.Views.*;
 final class Composer extends LinearLayout {
     private final NativeUi ui;
     private final Main a;
-    private final LinearLayout queue, ghost, stats;
+    private final LinearLayout queue, ghost, conflict;
+    private final UsageBar stats;
+    private final ScrollView queueBox;
     final EditText input;
     private final TextView suggestion, model, effort, submit;
     private JSONObject selection, sentSelection, usage;
     private String sentKey="", sentText="", ticket="", prediction="", queueKey="";
     private JSONArray queued=new JSONArray();
-    private boolean loading, canStop, ownQueue;
+    private boolean loading, canStop, ownQueue, queueButton;
 
     Composer(NativeUi ui) {
         super(ui.a);
         this.ui=ui;
         a=ui.a;
         setOrientation(VERTICAL);
-        ui.pad(this,14,8);
+        setPadding(ui.dp(15),ui.dp(8),ui.dp(15),ui.dp(10));
         queue=ui.column();
-        ScrollView queueBox=new ScrollView(a) {
+        queueBox=new ScrollView(a) {
             protected void onMeasure(int w,int h) {
-                super.onMeasure(w,MeasureSpec.makeMeasureSpec(ui.dp(126),MeasureSpec.AT_MOST));
+                int max=Math.max(ui.dp(86),Math.round(getResources().getDisplayMetrics().heightPixels*.23f));
+                super.onMeasure(w,MeasureSpec.makeMeasureSpec(max,MeasureSpec.AT_MOST));
             }
         };
         queueBox.addView(queue);
-        addView(queueBox,FILL,FIT);
+        queueBox.setBackground(ui.rounded(0xff222222,16));
+        queueBox.setClipToOutline(true);
+        queueBox.setVisibility(GONE);
+        conflict=ui.column();
+        conflict.setVisibility(GONE);
+        conflict.setBackground(ui.rounded(0xff232325,16));
+        ui.pad(conflict,14,9);
+        for (View v:new View[]{queueBox,conflict}) {
+            LayoutParams lp=new LayoutParams(FILL,FIT);
+            lp.bottomMargin=ui.dp(8);
+            addView(v,lp);
+        }
         LinearLayout editor=ui.column();
-        editor.setBackground(ui.rounded(0xff28282a,22));
-        ui.pad(editor,8,5);
+        editor.setBackground(ui.outlined(0xff222222,0xff3a3a3a,23));
+        editor.setPadding(ui.dp(16),ui.dp(6),ui.dp(9),ui.dp(6));
         addView(editor,FILL,FIT);
         FrameLayout entry=new FrameLayout(a);
         editor.addView(entry,FILL,FIT);
@@ -49,16 +63,17 @@ final class Composer extends LinearLayout {
         input.setImeOptions(EditorInfo.IME_ACTION_SEND|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         input.setBackground(null);
         input.setContentDescription("输入消息");
-        ui.pad(input,8,9);
-        input.setMinHeight(ui.dp(44));
+        input.setPadding(0,ui.dp(7),ui.dp(6),ui.dp(7));
+        input.setMinHeight(ui.dp(38));
+        input.setIncludeFontPadding(false);
         entry.addView(input,FILL,FIT);
         ghost=ui.row();
         suggestion=ui.text("",ui.font,0xff939398);
-        suggestion.setSingleLine();
+        suggestion.setMaxLines(3);
         suggestion.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        ui.pad(suggestion,8,0);
+        ui.pad(suggestion,0,7);
         ui.flex(ghost,suggestion);
-        TextView fill=ui.icon("↵","填入预测，不发送",()->{
+        ImageView fill=ui.tool(R.drawable.ic_fill,"填入预测，不发送",()->{
             if (!prediction.isEmpty() && input.length()==0) {
                 String text=prediction;
                 prediction="";
@@ -66,33 +81,57 @@ final class Composer extends LinearLayout {
                 input.setSelection(input.length());
             }
         });
-        fill.setTextSize(17);
-        fill.setTextColor(MUTED);
-        ghost.addView(fill,ui.dp(42),ui.dp(42));
-        entry.addView(ghost,FILL,ui.dp(44));
+        fill.setImageTintList(android.content.res.ColorStateList.valueOf(MUTED));
+        ui.pad(fill,3,3);
+        fill.setBackground(ui.outlined(0x00000000,0xff636367,6));
+        FrameLayout target=new FrameLayout(a);
+        target.addView(fill,new FrameLayout.LayoutParams(ui.dp(22),ui.dp(22),Gravity.CENTER));
+        ui.click(target,fill::performClick);
+        target.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        ghost.addView(target,ui.dp(40),ui.dp(38));
+        ghost.setGravity(Gravity.TOP);
+        entry.addView(ghost,FILL,FIT);
         ghost.setVisibility(GONE);
+
         LinearLayout bar=ui.row();
         editor.addView(bar);
         model=ui.button("跟随 Codex",()->pick(false));
         effort=ui.button("思考深度",()->pick(true));
         for (TextView v:new TextView[]{model,effort}) {
-            v.setTextColor(0xffccccd1);
+            v.setTextColor(0xffcccccc);
             v.setSingleLine();
             v.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            v.setCompoundDrawables(null,null,ui.glyph(R.drawable.ic_down,15,MUTED),null);
+            v.setCompoundDrawablePadding(ui.dp(3));
+            v.setMinHeight(ui.dp(44));
+            v.setMinWidth(0);
+            ui.pad(v,0,0);
         }
-        model.setGravity(Gravity.CENTER_VERTICAL);
-        ui.flex(bar,model);
-        bar.addView(effort);
-        ui.space(bar,4);
-        submit=ui.icon("↑","发送",()->{
+        LinearLayout selectors=ui.row();
+        selectors.addView(model,new LayoutParams(FIT,FIT,1));
+        ui.space(selectors,12);
+        selectors.addView(effort);
+        FrameLayout left=new FrameLayout(a);
+        left.addView(selectors,FIT,FIT);
+        ui.flex(bar,left);
+        ui.space(bar,8);
+        submit=ui.button("",()->{
             if (canStop) ui.send("stop","turn",str(ui.thread(),"turn"));
             else submit("send",false);
         });
-        bar.addView(submit,ui.dp(36),ui.dp(36));
-        stats=ui.row();
-        stats.setPadding(0,ui.dp(8),0,0);
-        addView(stats,FILL,FIT);
+        submit.setMinWidth(ui.dp(38));
+        submit.setMinHeight(ui.dp(38));
+        submit.setTextSize(13);
+        submit.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        submit.setTextColor(0xff111111);
+        bar.addView(submit,FIT,ui.dp(38));
+        stats=new UsageBar();
+        LayoutParams usageLayout=new LayoutParams(FILL,FIT);
+        usageLayout.gravity=Gravity.CENTER_HORIZONTAL;
+        usageLayout.topMargin=ui.dp(8);
+        addView(stats,usageLayout);
         ui.watch(input,text->{
+            conflict.setVisibility(GONE);
             if (!loading && !ui.draftKey().isEmpty()) a.save("draft:"+ui.draftKey(),text);
             if (!loading) update();
         });
@@ -111,6 +150,8 @@ final class Composer extends LinearLayout {
     void restyle() {
         input.setTextSize(ui.font);
         suggestion.setTextSize(ui.font);
+        lineHeight(input,1.52f);
+        lineHeight(suggestion,1.52f);
         model.setTextSize(Math.max(12,ui.font-1));
         effort.setTextSize(Math.max(12,ui.font-1));
         usage(usage);
@@ -132,6 +173,7 @@ final class Composer extends LinearLayout {
     }
 
     void offline() {
+        conflict.setVisibility(GONE);
         if (waiting()) ui.toast("连接中断，请核对记录后再发送");
         sentKey=queueKey=ticket=prediction="";
         queue(queued);
@@ -154,33 +196,68 @@ final class Composer extends LinearLayout {
                 cost,"剩余 "+number(m,"remaining","%.0f")+"%"};
         int i=0;
         for (String value:values) {
-            TextView t=ui.text(value,12,i==0?0xffeab16c:i==3?0xffa1d2f7:MUTED);
-            t.setGravity(Gravity.CENTER);
-            t.setMaxLines(2);
-            stats.addView(t,new LayoutParams(0,FIT,i==1 || i==2?1.3f:1f));
+            TextView t=ui.text(value,Math.max(12,ui.font*.82f),i==0?0xffeab16c:i==3?0xffa1d2f7:0xffb8b8bb);
+            t.setSingleLine();
+            stats.addView(t,FIT,FIT);
             i++;
+        }
+    }
+
+    // Keep each metric together; switch to two columns only when the four labels don't fit.
+    private final class UsageBar extends ViewGroup {
+        int columns, rowHeight;
+        UsageBar() { super(ui.a); }
+        protected void onMeasure(int w,int h) {
+            int width=Math.min(ui.dp(510),MeasureSpec.getSize(w));
+            int total=0;
+            rowHeight=0;
+            for (int i=0;i<getChildCount();i++) {
+                View v=getChildAt(i);
+                v.measure(MeasureSpec.makeMeasureSpec(width/2,MeasureSpec.AT_MOST),0);
+                total+=v.getMeasuredWidth();
+                rowHeight=Math.max(rowHeight,v.getMeasuredHeight());
+            }
+            columns=total+ui.dp(24)>width?2:4;
+            setMeasuredDimension(width,columns==4?rowHeight:rowHeight*2+ui.dp(3));
+        }
+        protected void onLayout(boolean changed,int l,int t,int r,int b) {
+            for (int start=0;start<getChildCount();start+=columns) {
+                int free=r-l;
+                for (int i=0;i<columns;i++) free-=getChildAt(start+i).getMeasuredWidth();
+                int gap=free/(columns+1), x=gap, y=start==0?0:rowHeight+ui.dp(3);
+                for (int i=0;i<columns;i++) {
+                    View v=getChildAt(start+i);
+                    v.layout(x,y,x+v.getMeasuredWidth(),y+rowHeight);
+                    x+=v.getMeasuredWidth()+gap;
+                }
+            }
         }
     }
 
     void queue(JSONArray items) {
         queued=items;
         queue.removeAllViews();
+        queueBox.setVisibility(items.length()==0?GONE:VISIBLE);
         boolean own=running(ui.thread()) && ui.thread().optBoolean("mine");
         ownQueue=own;
         for (int i=0;i<items.length();i++) {
             JSONObject item=items.optJSONObject(i);
-            LinearLayout line=ui.row();
-            line.setBackground(ui.rounded(SURFACE,14));
-            ui.pad(line,8,3);
-            TextView label=ui.text(str(item,"text")+"\n"+(own?"已排队":"电脑端已排队"),Math.max(12,ui.font-1),WHITE);
-            label.setMaxLines(4);
+            if (i>0) ui.divider(queue,0);
+            LinearLayout box=ui.column(), line=ui.row();
+            box.setPadding(ui.dp(13),ui.dp(11),ui.dp(13),ui.dp(1));
+            TextView label=ui.text(str(item,"text"),ui.font,WHITE);
+            label.setSingleLine();
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            ui.flex(line,label);
+            box.addView(label,FILL,FIT);
+            ui.flex(line,ui.text(own?"已排队":"电脑端已排队",Math.max(12,ui.font-1),MUTED));
             String key=str(item,"id");
             if (own && ui.queueActions) line.addView(ui.button("立即发送",()->queuedAction(key,true)));
-            line.addView(ui.button("撤回",()->queuedAction(key,false)));
+            TextView withdraw=ui.button("撤回",()->queuedAction(key,false));
+            withdraw.setTextColor(0xffbbbbbb);
+            line.addView(withdraw);
             for (int j=1;j<line.getChildCount();j++) line.getChildAt(j).setEnabled(ui.connected && queueKey.isEmpty());
-            ui.put(queue,line,3);
+            box.addView(line);
+            queue.addView(box);
         }
     }
 
@@ -262,10 +339,19 @@ final class Composer extends LinearLayout {
             }
         }
         if (labels.isEmpty()) { ui.toast("当前模型没有可选档位"); return; }
-        String title=depth?"思考深度":"选择模型";
-        if (running(ui.thread())) title+=" · 排队沿用当前设置";
-        new AlertDialog.Builder(a).setTitle(title).setSingleChoiceItems(labels.toArray(new String[0]),index,
-                (d,i)->{select(choices.get(i)); d.dismiss();}).show();
+        Views.Sheet picker=ui.new Sheet(depth?"思考深度":"选择模型","取消",.78f);
+        if (running(ui.thread())) {
+            TextView hint=ui.text("排队消息沿用当前设置。新选择在下一次直接发送时生效。",13,MUTED);
+            ui.pad(hint,6,10);
+            picker.body.addView(hint);
+        }
+        for (int i=0;i<labels.size();i++) {
+            JSONObject option=choices.get(i);
+            String detail=option==null?str(ui.menu,"model"):
+                    depth && "auto".equals(str(option,"effort"))?"由 Codex++ 按每条消息选择深度":"";
+            picker.item(labels.get(i),detail,0,index==i,()->select(option));
+        }
+        picker.show();
     }
 
     String predictionModel() {
@@ -303,14 +389,22 @@ final class Composer extends LinearLayout {
         if (ownQueue!=own && queued.length()!=0) queue(queued);
         boolean stop=own && !typed;
         boolean enabled=ui.connected && !waiting() && (stop || typed);
-        if (canStop!=stop || submit.getBackground()==null) {
-            submit.setText(stop?"■":"↑");
-            submit.setTextSize(stop?16:23);
-            ui.pad(submit,0,0);
-            submit.setTextColor(0xff181818);
-            submit.setBackground(ui.rounded(WHITE,20));
+        boolean queueing=busy && typed;
+        if (canStop!=stop || queueButton!=queueing || submit.getBackground()==null) {
+            ui.pad(submit,queueing?13:0,0);
+            submit.setText(queueing?"排队":"");
+            if (queueing) submit.setBackground(ui.rounded(WHITE,20));
+            else {
+                LayerDrawable icon=new LayerDrawable(new android.graphics.drawable.Drawable[]{
+                    ui.rounded(WHITE,20),stop?ui.rounded(0xff101010,3):ui.glyph(R.drawable.ic_up,23,0xff111111)});
+                int side=ui.dp(stop?13:23);
+                icon.setLayerSize(1,side,side);
+                icon.setLayerGravity(1,Gravity.CENTER);
+                submit.setBackground(icon);
+            }
         }
         canStop=stop;
+        queueButton=queueing;
         submit.setEnabled(enabled);
         submit.setAlpha(enabled?1f:.42f);
         submit.setContentDescription(stop?"停止":busy?"排队发送":"发送");
@@ -318,8 +412,8 @@ final class Composer extends LinearLayout {
         if (!hint.contentEquals(input.getHint())) input.setHint(hint);
         String id=value("model"), label=str(choice(id),"name");
         if (label.isEmpty()) label=id.isEmpty()?"跟随 Codex":id;
-        label+="  ⌄";
-        String level=depth(value("effort"))+"  ⌄";
+        String level=depth(value("effort"));
+        effort.setTextColor("Auto".equals(level)?BLUE:0xffcccccc);
         if (!label.contentEquals(model.getText())) model.setText(label);
         if (!level.contentEquals(effort.getText())) effort.setText(level);
     }
@@ -328,6 +422,7 @@ final class Composer extends LinearLayout {
         if (!ui.connected || waiting() || ui.draftKey().isEmpty()) return;
         String value=input.getText().toString();
         if (value.trim().isEmpty()) return;
+        conflict.setVisibility(GONE);
         sentKey=ui.draftKey();
         sentText=value;
         sentSelection=inherit?null:selection;
@@ -385,10 +480,15 @@ final class Composer extends LinearLayout {
         update();
         if (same && (code.equals("writerBusy") || code.equals("settingsBusy"))) {
             boolean mismatch=code.equals("settingsBusy");
-            AlertDialog.Builder dialog=new AlertDialog.Builder(a).setTitle("消息未发送").setMessage(msg)
-                    .setNegativeButton("取消",null).setPositiveButton(mismatch?"沿用原设置":"重试原聊天",(d,i)->submit("send",mismatch));
-            if (!running(ui.thread())) dialog.setNeutralButton("新建分支发送",(d,i)->submit("forkSend",false));
-            dialog.show();
+            conflict.removeAllViews();
+            conflict.addView(ui.title(mismatch?"当前设置无法用于排队":"电脑未接受排队请求，消息未发送",14));
+            conflict.addView(ui.text(msg,13,MUTED));
+            LinearLayout actions=ui.row();
+            ui.flex(actions,ui.button(mismatch?"沿用原设置":"重试原聊天",()->submit("send",mismatch)));
+            if (!running(ui.thread())) ui.flex(actions,ui.button("新建分支发送",()->submit("forkSend",false)));
+            actions.addView(ui.button("取消",()->conflict.setVisibility(GONE)));
+            conflict.addView(actions);
+            conflict.setVisibility(VISIBLE);
         } else ui.toast(msg);
     }
 }

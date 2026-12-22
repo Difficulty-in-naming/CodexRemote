@@ -15,9 +15,12 @@ with ZipFile(apk) as z:
     assert not any(p.endswith((".html", ".js", ".css")) for p in z.namelist())
     dex = b"".join(z.read(p) for p in z.namelist() if p.endswith(".dex"))
     assert b"Landroid/webkit/" not in dex
-    for screen in ["NativeUi", "Composer", "Transcript", "Markup", "Preferences"]:
+    for screen in ["NativeUi", "Composer", "Transcript", "Markup", "Preferences", "Views$Sheet"]:
         assert ("L"+package.replace(".", "/")+"/"+screen+";").encode() in dex
-    assert "assets/commonmark.txt" in z.namelist()
+    for resource in ("res/anim/sheet_in.xml", "res/anim/sheet_out.xml", "res/drawable/ic_folder.xml",
+                     "res/drawable/ic_fill.xml", "assets/commonmark.txt"):
+        assert resource in z.namelist(), resource
+    assert b"Landroid/widget/SeekBar;" in dex and b"Landroid/widget/Switch;" in dex
 print("Native APK:", version, "no web runtime or HTML/JS assets")
 
 if len(sys.argv) == 2:

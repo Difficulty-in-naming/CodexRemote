@@ -5,6 +5,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent / "host"))
 from usage import Usage, remaining
@@ -59,10 +60,20 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("invalid update request accepted")
     release = updates.RELEASE_PAGE.removesuffix("latest")
     tag = release + "tag/v1.0.10"
-    for target in ("Windows-x64", "macOS-arm64", "macOS-x86_64"):
+    for target in ("Windows-x64", "macOS-arm64"):
         assert updates.desktop_release(tag, "1.0.9", target) == (
             "1.0.10", release + f"download/v1.0.10/CodexRemote-1.0.10-{target}.zip")
         assert updates.desktop_release(tag, "1.0.10", target) == ("1.0.10", None)
+    missing = updates.urllib.error.HTTPError(tag, 404, "Not Found", {}, None)
+    with patch.object(updates.urllib.request, "urlopen") as fetch:
+        fetch.return_value.__enter__.return_value.geturl.return_value = tag
+        fetch.side_effect = [fetch.return_value, missing]
+        try:
+            updates.check_desktop("1.0.9")
+        except ValueError as exc:
+            assert "尚未发布" in str(exc)
+        else:
+            raise AssertionError("offered a missing desktop package")
     for bad in (tag.replace("github.com", "example.org"), tag + "-rc1", tag + "/other"):
         try:
             updates.desktop_release(bad, "1.0.9", "Windows-x64")

@@ -1,6 +1,5 @@
 package studio.minigames.codexremote;
 
-import android.app.AlertDialog;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
 import android.view.*;
@@ -10,8 +9,10 @@ import org.json.*;
 
 final class NativeUi extends Views {
     final Map<String,JSONObject> rows=new LinkedHashMap<>();
-    final LinearLayout home, chat, offline, pair;
-    final TextView connection, heading, group, create;
+    final LinearLayout home, chat, offline, searchBar, codeForm;
+    final FrameLayout pair;
+    final ImageView create, more;
+    final TextView connection, heading, group, pageTitle;
     final View other;
     final Transcript transcript;
     final ChatMedia media;
@@ -29,28 +30,62 @@ final class NativeUi extends Views {
     NativeUi(Main a) {
         super(a);
         settings=new Preferences(this);
-        pair=column();
-        pair.setGravity(Gravity.CENTER);
-        pad(pair,26,20);
-        TextView mark=title("❯_",29);
-        mark.setBackground(rounded(SURFACE,22));
-        pad(mark,21,16);
-        pair.addView(mark);
-        space(pair,20);
-        pair.addView(title("连接电脑",25));
+        pair=new FrameLayout(a);
+        ScrollView welcome=new ScrollView(a);
+        welcome.setFillViewport(true);
+        LinearLayout center=column();
+        center.setGravity(Gravity.CENTER);
+        center.setPadding(dp(24),dp(64),dp(24),dp(32));
+        welcome.addView(center,FILL,FIT);
+        pair.addView(welcome,FILL,FILL);
+        ImageView gear=tool(R.drawable.ic_gear,"设置",settings::show);
+        FrameLayout.LayoutParams corner=new FrameLayout.LayoutParams(dp(44),dp(44),Gravity.TOP|Gravity.END);
+        corner.setMargins(0,dp(10),dp(7),0);
+        pair.addView(gear,corner);
+        ImageView mark=new ImageView(a);
+        mark.setImageResource(R.drawable.icon);
+        center.addView(mark,dp(72),dp(72));
+        space(center,24);
+        center.addView(title("连接电脑",24));
         TextView note=text("打开电脑上的「Codex 远程连接」\n手机和电脑需在同一局域网或私人 VPN",14,MUTED);
         note.setGravity(Gravity.CENTER);
-        put(pair,note,16);
-        TextView scan=button("扫码连接",a::scan);
-        scan.setBackground(rounded(WHITE,24));
-        scan.setTextColor(0xff171717);
-        pair.addView(scan,dp(236),dp(48));
+        note.setLineSpacing(dp(5),1.1f);
+        put(center,note,16);
+        space(center,16);
+        LinearLayout scan=row();
+        scan.setBackground(rounded(WHITE,25));
+        scan.setGravity(Gravity.CENTER);
+        scan.addView(symbol(R.drawable.ic_qr,22,0xff141414));
+        space(scan,9);
+        TextView button=title("扫码连接",15);
+        button.setTextColor(0xff141414);
+        scan.addView(button);
+        click(scan,a::scan);
+        center.addView(scan,Math.min(dp(340),getResources().getDisplayMetrics().widthPixels-dp(48)),dp(50));
         LinearLayout options=row();
         options.addView(button("输入 IP 连接",()->pairByIp(false)));
         options.addView(button("CF 连接",()->pairByIp(true)));
-        pair.addView(options);
-        pair.addView(button("粘贴配对码",this::manual));
-        pair.addView(button("设置",settings::show));
+        center.addView(options);
+        codeForm=row();
+        EditText code=edit("电脑上复制的配对码");
+        code.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        code.setSaveEnabled(false);
+        flex(codeForm,code);
+        codeForm.addView(button("连接",()->{
+            String value=code.getText().toString().trim();
+            code.setText("");
+            keyboard(code,false);
+            a.pair(value);
+        }));
+        codeForm.setVisibility(GONE);
+        TextView manual=button("粘贴配对码",()->{
+            boolean open=codeForm.getVisibility()!=VISIBLE;
+            codeForm.setVisibility(open?VISIBLE:GONE);
+            keyboard(code,open);
+        });
+        manual.setTextColor(MUTED);
+        center.addView(manual);
+        center.addView(codeForm,FILL,FIT);
         flex(this,pair);
         offline=row();
         offline.setBackgroundColor(SURFACE);
@@ -62,22 +97,32 @@ final class NativeUi extends Views {
         home=column();
         flex(this,home);
         LinearLayout bar=row();
-        bar.setPadding(dp(18),dp(7),dp(6),dp(5));
-        flex(bar,title("所有聊天",23));
+        bar.setPadding(dp(17),dp(12),dp(7),dp(10));
+        pageTitle=title("所有聊天",Math.min(29,Math.max(21,font*1.66f)));
+        pageTitle.setLetterSpacing(-.025f);
+        flex(bar,pageTitle);
         query=edit("搜索聊天或项目");
         watch(query,s->adapter.refresh());
-        bar.addView(icon("⌕","搜索聊天",this::search));
-        create=icon("＋","新建聊天",this::projects);
+        bar.addView(tool(R.drawable.ic_glass,"搜索聊天",this::search));
+        create=tool(R.drawable.ic_edit,"新建聊天",this::projects);
         bar.addView(create);
-        bar.addView(icon("⚙︎","设置",settings::show));
+        bar.addView(tool(R.drawable.ic_gear,"设置",settings::show));
         home.addView(bar);
-        query.setVisibility(GONE);
-        LayoutParams search=new LayoutParams(FILL,FIT);
-        search.setMargins(dp(15),0,dp(15),dp(10));
-        home.addView(query,search);
+        searchBar=row();
+        searchBar.setPadding(dp(15),0,dp(10),dp(10));
+        flex(searchBar,query);
+        space(searchBar,9);
+        searchBar.addView(button("取消",this::search));
+        searchBar.setVisibility(GONE);
+        home.addView(searchBar,FILL,FIT);
         list=new ListView(a);
-        list.setSelector(android.R.color.transparent);
+        list.setSelector(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x22ffffff),null,rounded(WHITE,15)));
+        list.setDrawSelectorOnTop(true);
         list.setDivider(null);
+        list.setPadding(0,dp(4),0,dp(18));
+        list.setClipToPadding(false);
+        list.setVerticalScrollBarEnabled(false);
         list.setAdapter(adapter);
         list.setOnItemClickListener((v,item,i,id)->adapter.open(i));
         list.setOnItemLongClickListener((v,item,i,id)->adapter.actions(i));
@@ -86,26 +131,40 @@ final class NativeUi extends Views {
         chat.setBackgroundColor(0xff131313);
         flex(this,chat);
         LinearLayout top=row();
-        pad(top,4,4);
-        top.addView(icon("‹","返回",this::home));
+        top.setPadding(dp(3),dp(9),dp(5),dp(10));
+        FrameLayout back=new FrameLayout(a);
+        ImageView arrow=tool(R.drawable.ic_chev,"返回",this::home);
+        arrow.setRotation(180);
+        back.addView(arrow,dp(44),dp(44));
         other=dot();
-        top.addView(other,dp(9),dp(9));
+        FrameLayout.LayoutParams badge=new FrameLayout.LayoutParams(dp(9),dp(9),Gravity.TOP|Gravity.END);
+        badge.setMargins(0,dp(6),dp(4),0);
+        back.addView(other,badge);
+        top.addView(back,dp(44),dp(44));
         LinearLayout title=column();
-        heading=title("",16);
-        group=text("",12,MUTED);
+        heading=title("",font*1.09f);
+        group=text("",Math.max(12,font*.84f),MUTED);
         heading.setGravity(Gravity.CENTER);
         group.setGravity(Gravity.CENTER);
         group.setSingleLine();
+        group.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.addView(heading);
+        space(title,3);
         title.addView(group);
         flex(top,title);
-        top.addView(icon("⚙︎","设置",settings::show));
-        top.addView(icon("⋯","会话操作",()->actions(current)));
-        chat.addView(top,FILL,dp(58));
+        top.addView(tool(R.drawable.ic_gear,"设置",settings::show));
+        more=tool(R.drawable.ic_more,"会话操作",()->actions(current));
+        top.addView(more);
+        top.setMinimumHeight(dp(65));
+        chat.addView(top,FILL,FIT);
         media=new ChatMedia(this);
         transcript=new Transcript(this);
-        flex(chat,transcript.scroll);
-        chat.addView(transcript.bottom);
+        FrameLayout history=new FrameLayout(a);
+        history.addView(transcript.scroll,FILL,FILL);
+        FrameLayout.LayoutParams jump=new FrameLayout.LayoutParams(dp(38),dp(38),Gravity.BOTTOM|Gravity.END);
+        jump.setMargins(0,0,dp(16),dp(4));
+        history.addView(transcript.bottom,jump);
+        flex(chat,history);
         composer=new Composer(this);
         chat.addView(composer,FILL,FIT);
         create.setEnabled(false);
@@ -134,6 +193,7 @@ final class NativeUi extends Views {
     void activate(String target) {
         if (!a.prefs.contains("code")) { pair.setVisibility(VISIBLE); return; }
         pair.setVisibility(GONE);
+        codeForm.setVisibility(GONE);
         if (!target.isEmpty()) pending=target;
         if (!fresh && current.isEmpty()) home.setVisibility(VISIBLE);
         if (!connected) offline.setVisibility(VISIBLE);
@@ -152,8 +212,10 @@ final class NativeUi extends Views {
     void destroy() { pause(); media.destroy(); settings.close(); }
 
     boolean back() {
-        if (chat.getVisibility()==VISIBLE) home();
-        else if (query.getVisibility()==VISIBLE) search();
+        if (pair.getVisibility()==VISIBLE && codeForm.getVisibility()==VISIBLE) {
+            codeForm.setVisibility(GONE);
+        } else if (chat.getVisibility()==VISIBLE) home();
+        else if (searchBar.getVisibility()==VISIBLE) search();
         else return false;
         return true;
     }
@@ -164,12 +226,6 @@ final class NativeUi extends Views {
         pairing.show();
     }
 
-    private void manual() {
-        EditText field=edit("电脑上复制的配对码");
-        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        new AlertDialog.Builder(a).setTitle("粘贴配对码").setView(field)
-                .setNegativeButton("取消",null).setPositiveButton("连接",(d,i)->a.pair(field.getText().toString().trim())).show();
-    }
     private void forget() {
         a.forget();
         clearSession();
@@ -191,8 +247,8 @@ final class NativeUi extends Views {
     }
 
     private void search() {
-        boolean open=query.getVisibility()!=VISIBLE;
-        query.setVisibility(open?VISIBLE:GONE);
+        boolean open=searchBar.getVisibility()!=VISIBLE;
+        searchBar.setVisibility(open?VISIBLE:GONE);
         if (!open) query.setText("");
         keyboard(query,open);
     }
@@ -201,15 +257,17 @@ final class NativeUi extends Views {
         LinkedHashMap<String,String> names=new LinkedHashMap<>();
         for (JSONObject row:rows.values()) names.put(str(row,"project"),str(row,"group"));
         names.put("-","未归入项目");
-        List<String> keys=new ArrayList<>(names.keySet());
-        new AlertDialog.Builder(a).setTitle("在哪个项目新建聊天？")
-                .setItems(names.values().toArray(new String[0]),(d,i)->open("",keys.get(i))).show();
+        Sheet sheet=new Sheet("在哪个项目新建聊天？","取消",.80f);
+        names.forEach((key,name)->sheet.item(name,"",R.drawable.ic_folder,false,()->open("",key)));
+        sheet.show();
     }
 
     private void actions(String id) {
-        if (id.isEmpty()) return;
-        new AlertDialog.Builder(a).setTitle(str(rows.get(id),"name")).setItems(
-                new String[]{"复制深度链接","复制会话 ID"},(d,i)->a.copyChat(id,i==0)).show();
+        if (!rows.containsKey(id)) return;
+        Sheet sheet=new Sheet(str(rows.get(id),"name"),"取消",.80f);
+        sheet.item("复制深度链接","",R.drawable.ic_link,false,()->a.copyChat(id,true));
+        sheet.item("复制会话 ID","",R.drawable.ic_copy,false,()->a.copyChat(id,false));
+        sheet.show();
     }
 
     private void home() {
@@ -259,6 +317,7 @@ final class NativeUi extends Views {
             }
         }
         other.setVisibility(unread?VISIBLE:INVISIBLE);
+        more.setVisibility(fresh?GONE:VISIBLE);
         heading.setText(fresh?"新聊天":str(thread(),"name"));
         String name=str(thread(),"group");
         if (fresh) for (JSONObject r:rows.values()) if (project.equals(str(r,"project"))) {
@@ -335,6 +394,7 @@ final class NativeUi extends Views {
                     connection.setText(message);
                 }
                 composer.offline();
+                settings.refresh();
                 settings.localStatus("");
                 return;
             case "list": case "rows": catalog(m); return;
@@ -365,7 +425,9 @@ final class NativeUi extends Views {
                 LinearLayout content=column();
                 if (file.toLowerCase(Locale.ROOT).endsWith(".md")) new Markup(this).render(content,body,false);
                 else content.addView(text(body.isEmpty()?"空文档":body,font,WHITE));
-                dialog(file,content);
+                Sheet doc=new Sheet(file,"关闭",.91f);
+                doc.body.addView(content,FILL,FIT);
+                doc.show();
                 break;
             case "usage": composer.usage(m); break;
             case "prediction": composer.predicted(m); break;
@@ -441,27 +503,35 @@ final class NativeUi extends Views {
             long minutes=(System.currentTimeMillis()/1000-at)/60;
             if (minutes<1) return "刚刚";
             if (minutes<60) return minutes+" 分钟";
-            if (minutes<1440) return minutes/60+" 小时";
-            return android.text.format.DateFormat.format("M/d",at*1000).toString();
+            java.time.LocalDate date=java.time.Instant.ofEpochSecond(at).atZone(java.time.ZoneId.systemDefault()).toLocalDate();
+            java.time.LocalDate today=java.time.LocalDate.now();
+            if (today.equals(date)) return minutes/60+" 小时";
+            if (today.minusDays(1).equals(date)) return "昨天";
+            return (today.getYear()==date.getYear()?"":date.getYear()+"/")+date.getMonthValue()+"/"+date.getDayOfMonth();
         }
         public View getView(int i,View recycled,ViewGroup parent) {
             JSONObject item=getItem(i);
             if (item.has("empty")) {
                 TextView v=text(str(item,"empty"),font,MUTED);
-                pad(v,24,30);
+                v.setGravity(Gravity.CENTER);
+                pad(v,20,54);
                 return v;
             }
             boolean header=item.has("key"), show=item.optBoolean("expanded");
             boolean last=i+1==getCount() || getItem(i+1).has("key");
             LinearLayout wrap=column(), line=row();
-            wrap.setPadding(dp(14),0,dp(14),last?dp(12):0);
+            wrap.setPadding(dp(15),0,dp(15),last?dp(12):0);
             int top=header?dp(15):0, bot=last?dp(15):0;
-            GradientDrawable bg=rounded(header?0xff222225:0xff1d1d20,0);
+            GradientDrawable bg=rounded(0xff1d1d1f,0);
             bg.setCornerRadii(new float[]{top,top,top,top,bot,bot,bot,bot});
-            line.setBackground(bg);
-            line.setMinimumHeight(dp(header?50:46));
-            pad(line,15,6);
-            wrap.addView(line);
+            LinearLayout section=column();
+            section.setBackground(bg);
+            section.setPadding(dp(17),0,dp(header?14:17),0);
+            wrap.addView(section,FILL,FIT);
+            boolean separated=!header && i>0 && !getItem(i-1).has("key");
+            if (separated) divider(section,31);
+            line.setMinimumHeight(dp(header?49:45)-(separated?Math.max(1,dp(.65f)):0));
+            section.addView(line,FILL,FIT);
             if (header) {
                 List<JSONObject> items=groups.get(str(item,"key"));
                 boolean busy=false, blue=false;
@@ -469,17 +539,23 @@ final class NativeUi extends Views {
                     busy|=running(r);
                     blue|=a.unread(str(r,"id"),str(r,"turn"));
                 }
-                line.addView(text(show?"⌄":"›",19,MUTED),dp(26),FIT);
-                flex(line,title(str(items.get(0),"group"),font+1));
+                line.addView(symbol(R.drawable.ic_folder,20,WHITE));
+                space(line,11);
+                flex(line,title(str(items.get(0),"group"),font*1.09f));
+                space(line,8);
                 if (!show && blue) { line.addView(dot(),dp(9),dp(9)); space(line,8); }
                 if (!show && busy) { line.addView(new Ring(),dp(16),dp(16)); space(line,8); }
-                line.addView(text(String.valueOf(items.size()),font-1,MUTED));
+                line.addView(text(String.valueOf(items.size()),Math.max(12,font*.97f),MUTED));
+                space(line,5);
+                ImageView arrow=symbol(R.drawable.ic_chev,18,MUTED);
+                arrow.setRotation(show?90:0);
+                line.addView(arrow);
             } else {
                 FrameLayout slot=new FrameLayout(a);
                 if (running(item)) slot.addView(new Ring(),new FrameLayout.LayoutParams(dp(16),dp(16),Gravity.CENTER));
                 else if (a.unread(str(item,"id"),str(item,"turn"))) slot.addView(dot(),new FrameLayout.LayoutParams(dp(9),dp(9),Gravity.CENTER));
-                line.addView(slot,dp(17),dp(18));
-                space(line,10);
+                line.addView(slot,dp(20),dp(20));
+                space(line,11);
                 TextView name=text(str(item,"name"),font,WHITE);
                 name.setSingleLine();
                 name.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -495,7 +571,12 @@ final class NativeUi extends Views {
     }
 
     void resizeFont(int size) {
+        if (font==size) return;
         font=size;
+        pageTitle.setTextSize(Math.min(29,Math.max(21,font*1.66f)));
+        heading.setTextSize(font*1.09f);
+        group.setTextSize(Math.max(12,font*.84f));
+        query.setTextSize(font);
         a.prefs.edit().putInt("fontSize",font).apply();
         composer.restyle();
         transcript.restyle();

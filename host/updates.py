@@ -52,7 +52,9 @@ def desktop_release(location, current, target):
 
 
 def check_desktop(current):
-    target = "macOS-" + platform.machine() if sys.platform == "darwin" else "Windows-x64"
+    if sys.platform == "darwin" and platform.machine() != "arm64":
+        raise ValueError("新版 Mac 连接程序仅支持 Apple 芯片。")
+    target = "macOS-arm64" if sys.platform == "darwin" else "Windows-x64"
 
     def head(url):
         req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": f"CodexRemote/{current}"})
@@ -63,7 +65,12 @@ def check_desktop(current):
     try:
         version, url = desktop_release(head(RELEASE_PAGE), current, target)
         if url:
-            head(url)
+            try:
+                head(url)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    raise ValueError(f"{version} 的 {target} 安装包尚未发布，请稍后再试。") from exc
+                raise
         return version, url
     except urllib.error.HTTPError as exc:
         if exc.code in (403, 429):

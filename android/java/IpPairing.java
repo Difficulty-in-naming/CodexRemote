@@ -1,6 +1,5 @@
 package studio.minigames.codexremote;
 
-import android.app.AlertDialog;
 import android.text.method.DigitsKeyListener;
 import android.util.Base64;
 import android.view.Gravity;
@@ -17,8 +16,8 @@ final class IpPairing {
     private final NativeUi ui;
     private final EditText address;
     private final TextView note, number;
-    private AlertDialog dialog;
-    private Button action;
+    private Views.Sheet dialog;
+    private TextView action;
     private volatile SSLSocket socket;
     private volatile boolean cancelled, confirmed;
 
@@ -37,16 +36,16 @@ final class IpPairing {
     }
 
     void show() {
-        LinearLayout box=ui.column();
-        ui.pad(box,22,10);
-        box.addView(address,FILL,FIT);
-        ui.put(box,number,10);
-        ui.put(box,note,8);
-        dialog=new AlertDialog.Builder(ui.a).setTitle(mesh?"CF 连接":"输入 IP 连接").setView(box)
-                .setNegativeButton("取消",null).setPositiveButton("请求配对",null).show();
+        dialog=ui.new Sheet(mesh?"CF 连接":"输入 IP 连接","取消",.90f);
+        dialog.body.addView(address,FILL,FIT);
+        ui.put(dialog.body,number,10);
+        ui.put(dialog.body,note,12);
+        action=ui.button("请求配对",this::start);
+        action.setBackground(ui.rounded(WHITE,24));
+        action.setTextColor(0xff131313);
+        dialog.body.addView(action,FILL,ui.dp(48));
         dialog.setOnDismissListener(d->cancel());
-        action=dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        action.setOnClickListener(v->start());
+        dialog.show();
     }
 
     void cancel() {

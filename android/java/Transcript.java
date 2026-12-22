@@ -10,7 +10,7 @@ final class Transcript {
     private final NativeUi ui;
     final ScrollView scroll;
     private final LinearLayout content;
-    final TextView bottom;
+    final ImageView bottom;
     private final TextView older;
     private final TreeMap<Long,JSONObject> turns=new TreeMap<>();
     private final Set<String> expanded=new HashSet<>();
@@ -21,6 +21,7 @@ final class Transcript {
     boolean following=true;
     private int revision=-1;
     private boolean positioning;
+    private String toggled;
 
     Transcript(NativeUi ui) {
         this.ui=ui;
@@ -29,13 +30,17 @@ final class Transcript {
         content=ui.column();
         ui.pad(content,16,6);
         scroll.addView(content);
-        bottom=ui.button("↓  回到最新消息",this::end);
+        bottom=ui.tool(R.drawable.ic_up,"回到最新消息",this::end);
+        bottom.setRotation(180);
+        ui.pad(bottom,7,7);
+        bottom.setBackground(ui.outlined(0xff292929,0xff444444,19));
         older=ui.button("查看更早的消息",()->{
             if (ui.connected && !turns.isEmpty()) {
                 olderBusy(true);
                 ui.send("more","before",turns.firstKey());
             }
         });
+        older.setTextColor(MUTED);
         scroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->{
             if (!positioning) follow(content.getHeight()-scroll.getHeight()-y<ui.dp(110));
         });
@@ -169,7 +174,7 @@ final class Transcript {
             LinearLayout box=articles.get(id);
             if (box==null) {
                 box=ui.column();
-                ui.pad(box,0,10);
+                box.setPadding(0,ui.dp(16),0,ui.dp(9));
                 articles.put(id,box);
                 content.addView(box,index);
             } else if (!tail && !running(t) && str(t,"status").equals(box.getTag())) continue;
@@ -207,7 +212,13 @@ final class Transcript {
                 LinearLayout request=ui.column();
                 request.setBackground(ui.rounded(SURFACE,14));
                 ui.pad(request,12,10);
-                request.addView(ui.text(str(approval,"reason")+"\n"+str(approval,"detail"),ui.font,WHITE));
+                request.addView(ui.text(str(approval,"reason"),ui.font,WHITE));
+                TextView command=ui.text(str(approval,"detail"),Math.max(12,ui.font-1),0xffbbbbbb);
+                command.setTypeface(android.graphics.Typeface.MONOSPACE);
+                command.setTextIsSelectable(true);
+                command.setBackground(ui.rounded(0xff202020,6));
+                ui.pad(command,12,9);
+                ui.put(request,command,8);
                 LinearLayout buttons=ui.row();
                 Object key=approval.opt("key");
                 buttons.addView(ui.button("拒绝",()->ui.send("approve","key",key,"yes",false)));
@@ -233,12 +244,18 @@ final class Transcript {
         if (text.isEmpty()) return;
         TextView v=ui.text(text,ui.font,WHITE);
         v.setTextIsSelectable(true);
-        v.setBackground(ui.rounded(0xff28282a,18));
-        ui.pad(v,14,11);
+        v.setBackground(ui.outlined(0xff262626,0xff373737,17));
+        lineHeight(v,1.53f);
+        ui.pad(v,14,10);
         LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(FIT,FIT);
         p.gravity=Gravity.END;
-        p.setMargins(ui.dp(36),ui.dp(5),0,ui.dp(13));
-        box.addView(v,p);
+        p.bottomMargin=ui.dp(17);
+        LinearLayout row=ui.row();
+        row.addView(new Space(ui.a),new LinearLayout.LayoutParams(0,1,.12f));
+        LinearLayout right=ui.column();
+        right.addView(v,p);
+        row.addView(right,new LinearLayout.LayoutParams(0,FIT,.88f));
+        box.addView(row,FILL,FIT);
     }
 
     private void ring(LinearLayout box) {
@@ -249,23 +266,47 @@ final class Transcript {
 
     private LinearLayout fold(LinearLayout box,String key,String label,boolean busy) {
         LinearLayout row=ui.row();
-        row.setMinimumHeight(ui.dp(38));
+        row.setMinimumHeight(ui.dp(34));
+        boolean process=key.endsWith("/process");
+        if (!process && !busy) {
+            row.addView(ui.symbol(R.drawable.ic_term,16,MUTED));
+            ui.space(row,7);
+        }
         if (busy) {
             row.addView(ui.new Ring(),ui.dp(16),ui.dp(16));
             ui.space(row,7);
         }
         boolean open=expanded.contains(key);
-        row.addView(ui.text(label+(open?"  ˅":"  ›"),Math.max(12,ui.font-1),MUTED));
+        row.addView(ui.text(label,Math.max(12,ui.font-1),MUTED));
+        ui.space(row,4);
+        ImageView arrow=ui.symbol(R.drawable.ic_chev,15,MUTED);
+        if (key.equals(toggled)) {
+            toggled=null;
+            arrow.setRotation(open?0:90);
+            arrow.animate().rotation(open?90:0).setDuration(140).start();
+        } else arrow.setRotation(open?90:0);
+        row.addView(arrow);
         box.addView(row);
         ui.click(row,()->{
             if (!expanded.remove(key)) expanded.add(key);
+            toggled=key;
             boxToRefresh(box);
             render();
             scroll.post(()->follow(content.getHeight()-scroll.getHeight()-scroll.getScrollY()<ui.dp(110)));
         });
         if (!open) return null;
         LinearLayout detail=ui.column();
-        box.addView(detail);
+        if (process) box.addView(detail);
+        else {
+            LinearLayout branch=ui.row();
+            View rail=new View(ui.a);
+            rail.setBackgroundColor(0xff414141);
+            ui.space(branch,8);
+            branch.addView(rail,ui.dp(1),FILL);
+            ui.space(branch,15);
+            ui.flex(branch,detail);
+            ui.put(box,branch,6);
+        }
         return detail;
     }
 
@@ -295,9 +336,10 @@ final class Transcript {
             if (details!=null) for (int j=start;j<i;j++) {
                 JSONObject step=items.get(j);
                 String info=str(step,"info");
-                TextView detail=ui.text(str(step,"label")+(info.isEmpty()?"":"\n"+info),Math.max(12,ui.font-1),MUTED);
-                ui.pad(detail,12,5);
-                details.addView(detail);
+                LinearLayout action=ui.column();
+                action.addView(ui.text(str(step,"label"),Math.max(12,ui.font-1),0xffcccccc));
+                if (!info.isEmpty()) action.addView(ui.text(info,Math.max(12,ui.font-2),0xff999999));
+                ui.put(details,action,5);
             }
             if (busy) return;
         }

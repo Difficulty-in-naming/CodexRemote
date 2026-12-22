@@ -1,11 +1,10 @@
 package studio.minigames.codexremote;
 
 import android.animation.ValueAnimator;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.text.*;
-import android.util.TypedValue;
 import android.view.*;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
@@ -13,7 +12,7 @@ import java.util.function.Consumer;
 import org.json.*;
 
 class Views extends LinearLayout {
-    static final int WHITE=0xfff4f4f5, MUTED=0xffaaaab0, BLUE=0xff67b6ff, SURFACE=0xff232325;
+    static final int WHITE=0xfff6f6f6, MUTED=0xffaaaab0, BLUE=0xff76c4ff, SURFACE=0xff252527;
     static final int FILL=-1, FIT=-2;
     final Main a;
     int font;
@@ -23,7 +22,7 @@ class Views extends LinearLayout {
         a=activity;
         font=a.prefs.getInt("fontSize",14);
         setOrientation(VERTICAL);
-        setBackgroundColor(0xff101010);
+        setBackgroundColor(0xff0a0a0a);
     }
 
     static JSONObject obj(Object... fields) {
@@ -52,6 +51,39 @@ class Views extends LinearLayout {
         d.setCornerRadius(dp(radius));
         return d;
     }
+    GradientDrawable outlined(int color,int stroke,float radius) {
+        GradientDrawable d=rounded(color,radius);
+        d.setStroke(dp(1),stroke);
+        return d;
+    }
+
+    Drawable glyph(int res,int size,int color) {
+        Drawable d=a.getDrawable(res).mutate();
+        d.setTint(color);
+        d.setBounds(0,0,dp(size),dp(size));
+        return d;
+    }
+    ImageView symbol(int res,int size,int color) {
+        ImageView v=new ImageView(a);
+        v.setImageDrawable(glyph(res,size,color));
+        v.setLayoutParams(new LayoutParams(dp(size),dp(size)));
+        return v;
+    }
+    ImageView tool(int res,String label,Runnable action) {
+        ImageView v=symbol(res,23,WHITE);
+        v.setContentDescription(label);
+        v.setLayoutParams(new LayoutParams(dp(44),dp(44)));
+        pad(v,10,10);
+        click(v,action);
+        return v;
+    }
+    void divider(LinearLayout parent,int inset) {
+        View rule=new View(a);
+        rule.setBackgroundColor(0xff38383b);
+        LayoutParams lp=new LayoutParams(FILL,Math.max(1,dp(.65f)));
+        lp.leftMargin=dp(inset);
+        parent.addView(rule,lp);
+    }
     LinearLayout column() {
         LinearLayout v=new LinearLayout(a);
         v.setOrientation(VERTICAL);
@@ -73,14 +105,14 @@ class Views extends LinearLayout {
     }
     TextView text(CharSequence value,float size,int color) {
         TextView t=new TextView(a);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP,size);
+        t.setTextSize(size);
         t.setTextColor(color);
         t.setText(value);
         t.setIncludeFontPadding(false);
-        t.setLineSpacing(dp(2),1.07f);
+        t.setLineSpacing(0,1.04f);
         return t;
     }
-    TextView title(String name,int size) {
+    TextView title(String name,float size) {
         TextView v=text(name,size,WHITE);
         v.setTypeface(Typeface.DEFAULT_BOLD);
         v.setSingleLine();
@@ -94,8 +126,8 @@ class Views extends LinearLayout {
     }
     TextView button(String name,Runnable run) {
         TextView b=text(name,font,BLUE);
-        b.setMinWidth(dp(42));
-        b.setMinHeight(dp(42));
+        b.setMinWidth(dp(44));
+        b.setMinHeight(dp(44));
         b.setGravity(Gravity.CENTER);
         pad(b,9,4);
         click(b,run);
@@ -108,7 +140,7 @@ class Views extends LinearLayout {
         b.setContentDescription(label);
         return b;
     }
-    void watch(EditText input,Consumer<String> change) {
+    void watch(TextView input,Consumer<String> change) {
         input.addTextChangedListener(new TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
             public void onTextChanged(CharSequence s,int start,int before,int count){}
@@ -126,20 +158,134 @@ class Views extends LinearLayout {
         pad(e,14,11);
         return e;
     }
+    static void lineHeight(TextView v,float factor) {
+        Paint.FontMetricsInt metrics=v.getPaint().getFontMetricsInt();
+        if (android.os.Build.VERSION.SDK_INT>=28) v.setFallbackLineSpacing(false);
+        v.setLineSpacing(Math.max(0,v.getTextSize()*factor-(metrics.descent-metrics.ascent)),1f);
+    }
+
     void keyboard(View v,boolean show) {
         InputMethodManager keyboard=a.getSystemService(InputMethodManager.class);
         if (show) {
             v.requestFocus();
             v.post(()->keyboard.showSoftInput(v,InputMethodManager.SHOW_IMPLICIT));
-        } else keyboard.hideSoftInputFromWindow(getWindowToken(),0);
+        } else keyboard.hideSoftInputFromWindow(v.getWindowToken(),0);
     }
-    void toast(String s) { Toast.makeText(a,s,Toast.LENGTH_SHORT).show(); }
-    AlertDialog dialog(String heading,View content) {
-        ScrollView scroll=new ScrollView(a);
-        scroll.addView(content);
-        pad(scroll,20,10);
-        return new AlertDialog.Builder(a).setTitle(heading).setView(scroll).setPositiveButton("完成",null).show();
+    private TextView notice;
+    private final Runnable hideNotice=()->notice.setVisibility(GONE);
+    void toast(String message) {
+        if (!a.foreground || !hasWindowFocus()) {
+            Toast.makeText(a,message,Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (notice==null) {
+            notice=text("",Math.max(12,font-1),WHITE);
+            notice.setBackground(rounded(0xff393939,15));
+            notice.setElevation(dp(6));
+            notice.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            pad(notice,16,10);
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(FIT,FIT,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+            lp.setMargins(dp(20),0,dp(20),dp(90));
+            a.addContentView(notice,lp);
+        }
+        notice.setMaxHeight(getHeight()/2);
+        notice.setText(message);
+        notice.setVisibility(VISIBLE);
+        removeCallbacks(hideNotice);
+        postDelayed(hideNotice,4200);
     }
+
+    // One bottom-anchored, inset-aware window for settings, menus and documents.
+    final class Sheet extends Dialog {
+        final LinearLayout body=column();
+        final ScrollView scroll=new ScrollView(a);
+
+        Sheet(String heading,String close,float fraction) {
+            super(a,R.style.Sheet);
+            setTitle(heading);
+            setCanceledOnTouchOutside(true);
+            Window window=getWindow();
+            window.setGravity(Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            LinearLayout panel=new LinearLayout(a) {
+                protected void onConfigurationChanged(android.content.res.Configuration config) {
+                    super.onConfigurationChanged(config);
+                    window.setLayout(Math.min(dp(560),getResources().getDisplayMetrics().widthPixels),FIT);
+                }
+                protected void onMeasure(int w,int h) {
+                    int width=Math.min(dp(560),MeasureSpec.getSize(w));
+                    int height=Math.min(MeasureSpec.getSize(h),(int)(getResources().getDisplayMetrics().heightPixels*fraction));
+                    super.onMeasure(MeasureSpec.makeMeasureSpec(width,MeasureSpec.EXACTLY),
+                            MeasureSpec.makeMeasureSpec(height,MeasureSpec.AT_MOST));
+                }
+            };
+            panel.setOrientation(VERTICAL);
+            GradientDrawable surface=rounded(0xff19191b,0);
+            float r=dp(24);
+            surface.setCornerRadii(new float[]{r,r,r,r,0,0,0,0});
+            panel.setBackground(surface);
+            LinearLayout header=column();
+            header.setGravity(Gravity.CENTER_HORIZONTAL);
+            header.setPadding(dp(20),dp(8),dp(20),dp(4));
+            View grip=new View(a);
+            grip.setBackground(rounded(0xff545458,2));
+            header.addView(grip,dp(36),dp(4));
+            LinearLayout line=row();
+            line.setMinimumHeight(dp(48));
+            flex(line,title(heading,Math.max(19,font*1.21f)));
+            TextView finish=button(close,this::dismiss);
+            pad(finish,0,0);
+            finish.setGravity(Gravity.CENTER_VERTICAL|Gravity.END);
+            finish.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+            line.addView(finish);
+            header.addView(line,FILL,FIT);
+            panel.addView(header,FILL,FIT);
+            header.setOnTouchListener(new OnTouchListener(){
+                float start;
+                public boolean onTouch(View v,MotionEvent e) {
+                    switch(e.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            panel.animate().cancel();
+                            start=e.getRawY()-panel.getTranslationY();
+                            break;
+                        case MotionEvent.ACTION_MOVE:
+                            panel.setTranslationY(Math.max(0,e.getRawY()-start));
+                            break;
+                        case MotionEvent.ACTION_UP:
+                            if (panel.getTranslationY()>dp(68)) { dismiss(); break; }
+                        case MotionEvent.ACTION_CANCEL:
+                            panel.animate().translationY(0).setDuration(160).start();
+                    }
+                    return true;
+                }
+            });
+            body.setPadding(dp(16),0,dp(16),dp(16));
+            scroll.addView(body,FILL,FIT);
+            scroll.setVerticalScrollBarEnabled(false);
+            panel.addView(scroll,FILL,FIT);
+            setContentView(panel);
+            window.setLayout(Math.min(dp(560),getResources().getDisplayMetrics().widthPixels),FIT);
+        }
+
+        void item(String label,String detail,int icon,boolean selected,Runnable action) {
+            if (body.getChildCount()>0) divider(body,5);
+            LinearLayout line=row();
+            line.setMinimumHeight(dp(50));
+            pad(line,6,6);
+            if (icon!=0) { line.addView(symbol(icon,20,WHITE)); space(line,12); }
+            LinearLayout labels=column();
+            labels.addView(text(label,font,WHITE));
+            if (!detail.isEmpty()) labels.addView(text(detail,Math.max(12,font-2),MUTED));
+            flex(line,labels);
+            if (selected) {
+                line.setSelected(true);
+                line.addView(symbol(R.drawable.ic_accept,22,BLUE));
+            }
+            click(line,()->{ dismiss(); action.run(); });
+            body.addView(line,FILL,FIT);
+        }
+    }
+
     View dot() {
         View v=new View(a);
         v.setContentDescription("未读");

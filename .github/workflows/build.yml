@@ -9,16 +9,15 @@ permissions:
 
 jobs:
   desktop:
+    name: ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-2025
             target: Windows-x64
-          - os: macos-15
+          - os: macos-26
             target: macOS-arm64
-          - os: macos-15-intel
-            target: macOS-x86_64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:

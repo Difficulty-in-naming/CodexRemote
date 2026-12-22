@@ -277,15 +277,18 @@ extension Dictionary where Key == String, Value == Any {
         let id = row.rowID, turn = row.string("turn")
         let before = defaults.string(forKey:key("last",id))
         let state = turn + ":" + (event ? "completed" : row.string("status"))
+        let dot = key("dot",id)
+        let read = row["desktopRead"] as? Bool == true || (active && id == current)
+        if read && defaults.string(forKey:dot) == turn { defaults.removeObject(forKey:dot) }
         if before != state {
             defaults.set(state,forKey:key("last",id))
             let done = event || (before != nil && row.string("status") == "completed")
             if !(active && id == current) && (done || (before == nil && row["unread"] as? Bool == true)) {
-                defaults.set(turn,forKey:key("dot",id))
+                if !read { defaults.set(turn,forKey:dot) }
                 if done { notify(row,approval:false) }
             }
         }
-        if !turn.isEmpty && defaults.string(forKey:key("dot",id)) == turn { unread.insert(id) }
+        if !turn.isEmpty && defaults.string(forKey:dot) == turn { unread.insert(id) }
         else { unread.remove(id) }
     }
 

@@ -141,20 +141,23 @@ public class Link extends Service {
         String before = prefs.getString("last:"+id, "");
         String state = event ? "completed" : row.getString("status");
         String now = turn + ":" + state;
+        // A desktop read changes neither the turn nor the task status.
+        boolean read = row.optBoolean("desktopRead");
+        if (read && turn.equals(prefs.getString("dot:"+id, null))) edit.remove("dot:"+id);
         if (now.equals(before)) return;
         edit.putString("last:"+id, now);
         if (prefs.contains("approval:"+id)) {
             edit.remove("approval:"+id);
             notifications.cancel(id, 2);
         }
-        if (before.isEmpty() && row.optBoolean("unread") && !id.equals(visible))
+        if (before.isEmpty() && !read && row.optBoolean("unread") && !id.equals(visible))
             edit.putString("dot:"+id, turn);
         if ("completed".equals(state) && !turn.isEmpty()
                 && (event || !before.isEmpty() || row.optLong("done") >= since)) {
             if (id.equals(visible)) {
                 if (alerts.enabled()) alerts.chime(this);
             } else {
-                edit.putString("dot:"+id, turn);
+                if (!read) edit.putString("dot:"+id, turn);
                 notifyChat(row, "已完成");
             }
         }

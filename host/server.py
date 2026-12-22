@@ -17,7 +17,7 @@ from updates import update_package
 from usage import Usage
 
 
-VERSION = "1.0.11"
+VERSION = "1.0.13"
 HEARTBEAT = 300
 
 
@@ -57,7 +57,7 @@ def notices(chats, previous, approvals, seen, since):
             completed = not old or (old["status"], old["turn"]) != (row["status"], row["turn"])
         info = dict(id=tid, turn=row["turn"], name=row["name"], group=row["group"])
         if completed and row["turn"] and row["status"] == "completed":
-            yield dict(type="completed", **info)
+            yield dict(type="completed", desktopRead=row["desktopRead"], **info)
         if tid in approvals and seen.get(tid) != approvals[tid]["key"]:
             yield dict(type="approval", key=approvals[tid]["key"], **info)
 
