@@ -4,25 +4,32 @@ import android.Manifest;
 import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
 import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
 import android.view.*;
-import android.webkit.*;
 import android.widget.*;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.PrintWriter;
 import org.json.JSONObject;
+import org.json.JSONException;
 
 public class Main extends Activity {
-    WebView web;
+    NativeUi ui;
     SharedPreferences prefs;
     Alerts alerts;
     volatile String download;
+    boolean github;
+    private Thread transfer;
+
+    void cancelDownload() {
+        download=null;
+        github=false;
+        if (transfer!=null) transfer.interrupt();
+        transfer=null;
+    }
     boolean resumeDownload;
-    boolean ready;
     volatile boolean foreground;
     String target = "";
 
@@ -30,25 +37,8 @@ public class Main extends Activity {
         super.onCreate(state);
         prefs = getSharedPreferences(Link.PREF,0);
         alerts = new Alerts(this);
-        web = new WebView(this);
-        web.setBackgroundColor(Color.rgb(16,16,16));
-        WebSettings settings = web.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(false);
-        settings.setBlockNetworkLoads(true);
-        settings.setDomStorageEnabled(true);
-        web.addJavascriptInterface(new Phone(), "Phone");
-        web.setWebViewClient(new WebViewClient(){
-            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r){ return true; }
-            public void onPageFinished(WebView v, String url) {
-                if (url.equals("file:///android_asset/index.html")) {
-                    ready = true;
-                    attach();
-                }
-            }
-        });
-        setContentView(web);
+        ui = new NativeUi(this);
+        setContentView(ui);
         if (Build.VERSION.SDK_INT >= 35) {
             getWindow().getDecorView().setOnApplyWindowInsetsListener((v, insets) -> {
                 android.graphics.Insets p = insets.getInsets(WindowInsets.Type.systemBars() |
@@ -58,7 +48,7 @@ public class Main extends Activity {
             });
         }
         readTarget(getIntent());
-        web.loadUrl("file:///android_asset/index.html");
+        if (state != null) target=state.getString("chat","");
     }
 
     static final String THREAD = "codex://threads/";
@@ -96,17 +86,22 @@ public class Main extends Activity {
                 || uri.toString().equals("codexremote://chat/"+id))) target = id;
     }
 
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString("chat",ui.current);
+    }
+
     protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
         readTarget(i);
-        if (ready) attach();
+        attach();
     }
 
     protected void onResume() {
         super.onResume();
         foreground = true;
         if (prefs.contains("code")) startForegroundService(new Intent(this, Link.class));
-        if (ready) attach();
+        attach();
         if (resumeDownload) {
             resumeDownload=false;
             if (download!=null) downloadApk();
@@ -116,7 +111,7 @@ public class Main extends Activity {
     void attach() {
         if (!foreground) return;
         Link.screen = this;
-        web.evaluateJavascript("activate("+prefs.contains("code")+","+JSONObject.quote(target)+")",null);
+        ui.activate(target);
         target = "";
         if (Link.instance != null) Link.instance.attach();
     }
@@ -124,24 +119,34 @@ public class Main extends Activity {
     protected void onPause() {
         foreground = false;
         Link.visible = "";
+        Link link = Link.instance;
+        ui.pause();
+        if (Link.screen == this && link != null) link.pauseDetails();
         super.onPause();
     }
 
     protected void onDestroy() {
         if (Link.screen == this) Link.screen = null;
-        ready = false;
-        web.destroy();
+        cancelDownload();
+        ui.destroy();
         super.onDestroy();
     }
 
     public void onBackPressed() {
-        web.evaluateJavascript("back()", value -> {if (!"true".equals(value)) moveTaskToBack(true);});
+        if (!ui.back()) moveTaskToBack(true);
     }
 
     void event(String json) {
+        try {
+            event(new JSONObject(json));
+        } catch (JSONException e) {
+            runOnUiThread(() -> ui.toast("电脑返回的数据格式不正确"));
+        }
+    }
+
+    void event(JSONObject msg) {
         runOnUiThread(() -> {
-            if (ready)
-                web.evaluateJavascript("receive(JSON.parse("+JSONObject.quote(json)+"))",null);
+            if (!isDestroyed()) ui.receive(msg);
         });
     }
 
@@ -150,8 +155,10 @@ public class Main extends Activity {
             Toast.makeText(this,"不是有效的 Codex 远程配对码",Toast.LENGTH_SHORT).show();
             return;
         }
+        String old = prefs.getString("code","");
+        if (!old.isEmpty() && !code.equals(old)) ui.clearSession();
         SharedPreferences.Editor edit = prefs.edit();
-        if (!code.equals(prefs.getString("code",""))) edit.clear();
+        if (!old.isEmpty() && !code.split(":")[3].equals(old.split(":")[3])) edit.clear();
         edit.putString("code",code).apply();
         startForegroundService(new Intent(this, Link.class));
         event("{\"type\":\"paired\"}");
@@ -184,6 +191,19 @@ public class Main extends Activity {
         Link link=Link.instance;
         if (!getPackageManager().canRequestPackageInstalls()) {
             updateStatus("未允许安装，授权后可再点更新。");
+        } else if (github) {
+            String version=download;
+            transfer=new Thread(()->{
+                try {
+                    byte[] bytes=Update.download(this,version);
+                    if (!Thread.currentThread().isInterrupted()) receivedApk(version,bytes);
+                } catch (Exception e) {
+                    runOnUiThread(()->{
+                        if (version.equals(download) && github) updateStatus("GitHub 下载失败，请检查网络后重试。");
+                    });
+                }
+            },"GitHubDownload");
+            transfer.start();
         } else if (link==null) {
             updateStatus("请先连接电脑。");
         } else {
@@ -191,7 +211,14 @@ public class Main extends Activity {
         }
     }
 
-    void receivedApk(String version, String data) {
+    void receivedApk(String version, String encoded) {
+        if (github || !version.equals(download)) return;
+        if (encoded.length()>11184812) { updateStatus("安装包过大"); return; }
+        try { receivedApk(version,android.util.Base64.decode(encoded,android.util.Base64.NO_WRAP)); }
+        catch (IllegalArgumentException bad) { updateStatus("安装包无效"); }
+    }
+
+    private void receivedApk(String version, byte[] data) {
         if (!version.equals(download)) return;
         if (!foreground) {
             updateStatus("已暂停安装，请在前台重新检查更新。");
@@ -213,94 +240,81 @@ public class Main extends Activity {
         }
     }
 
-    public final class Phone {
-        private SharedPreferences composer() {
-            String code=prefs.getString("code","");
-            if (code.isEmpty()) return null;
-            // Scope drafts to the paired certificate, including when the computer changes address.
-            return getSharedPreferences("composer-"+code.split(":")[3],0);
-        }
-        @JavascriptInterface public String saved(String key) {
-            SharedPreferences store=composer();
-            return store==null ? "" : store.getString(key,"");
-        }
-        @JavascriptInterface public void save(String key,String text) {
-            SharedPreferences store=composer();
-            if (store==null) return;
-            SharedPreferences.Editor edit=store.edit();
-            if (text.isEmpty()) edit.remove(key);
-            else edit.putString(key,text);
-            edit.apply();
-        }
-        @JavascriptInterface public void copyChat(String id, boolean link) {
-            if (id == null || !id.matches(ID)) return;
-            runOnUiThread(() -> {
-                String label = link ? "深度链接" : "会话 ID";
-                getSystemService(ClipboardManager.class).setPrimaryClip(
-                    ClipData.newPlainText(label, link ? THREAD+id : id));
-                if (Build.VERSION.SDK_INT < 33)
-                    Toast.makeText(Main.this,"已复制"+label,Toast.LENGTH_SHORT).show();
-            });
-        }
-        @JavascriptInterface public String version() { return Update.installed(Main.this).versionName; }
-        @JavascriptInterface public void install(String version) {
-            if (!version.matches("\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}")) return;
-            runOnUiThread(() -> {
-                download=version;
-                if (getPackageManager().canRequestPackageInstalls()) downloadApk();
-                else try {
-                    startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:"+getPackageName())),8);
-                } catch (ActivityNotFoundException | SecurityException e) {
-                    updateStatus("请在系统设置中允许本应用安装更新。");
-                }
-            });
-        }
-        @JavascriptInterface public void cancelDownload() { download=null; }
-        @JavascriptInterface public String alerts() {
-            return "{\"enabled\":"+alerts.enabled()+",\"sound\":"+alerts.sound()+",\"allowed\":"+alerts.allowed()+
-                   ",\"blocked\":"+alerts.blocked()+",\"muted\":"+alerts.muted()+"}";
-        }
-        @JavascriptInterface public void alertSettings() {
-            runOnUiThread(() -> {
-                try { startActivity(alerts.settings(Main.this)); }
-                catch (ActivityNotFoundException e) {
-                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));
-                }
-            });
-        }
-        @JavascriptInterface public void setAlert(boolean soundSwitch, boolean on) {
-            alerts.set(soundSwitch,on);
-            if (on && !alerts.allowed() && Build.VERSION.SDK_INT >= 33 &&
-                    shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
-                runOnUiThread(() -> requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},2));
-            } else if (on && (!alerts.allowed() || alerts.blocked() || (soundSwitch && alerts.muted()))) {
-                alertSettings();
+    private SharedPreferences composer() {
+        String code=prefs.getString("code","");
+        if (code.isEmpty()) return null;
+        // Scope drafts to the paired certificate, including when the computer changes address.
+        return getSharedPreferences("composer-"+code.split(":")[3],0);
+    }
+    String saved(String key) {
+        SharedPreferences store=composer();
+        return store==null ? "" : store.getString(key,"");
+    }
+    void save(String key,String text) {
+        SharedPreferences store=composer();
+        if (store==null) return;
+        SharedPreferences.Editor edit=store.edit();
+        if (text.isEmpty()) edit.remove(key);
+        else edit.putString(key,text);
+        edit.apply();
+    }
+    void copyChat(String id, boolean link) {
+        if (id == null || !id.matches(ID)) return;
+        runOnUiThread(() -> {
+            String label = link ? "深度链接" : "会话 ID";
+            getSystemService(ClipboardManager.class).setPrimaryClip(
+                ClipData.newPlainText(label, link ? THREAD+id : id));
+            if (Build.VERSION.SDK_INT < 33)
+                Toast.makeText(Main.this,"已复制"+label,Toast.LENGTH_SHORT).show();
+        });
+    }
+    String version() { return Update.installed(Main.this).versionName; }
+    void install(String version,boolean viaGitHub) {
+        if (!version.matches("\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}")) return;
+        runOnUiThread(() -> {
+            github=viaGitHub;
+            download=version;
+            if (getPackageManager().canRequestPackageInstalls()) downloadApk();
+            else try {
+                startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:"+getPackageName())),8);
+            } catch (ActivityNotFoundException | SecurityException e) {
+                updateStatus("请在系统设置中允许本应用安装更新。");
             }
+        });
+    }
+    void alertSettings() {
+        runOnUiThread(() -> {
+            try { startActivity(alerts.settings(Main.this)); }
+            catch (ActivityNotFoundException e) {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));
+            }
+        });
+    }
+    void setAlert(boolean soundSwitch, boolean on) {
+        alerts.set(soundSwitch,on);
+        if (on && !alerts.allowed() && Build.VERSION.SDK_INT >= 33 &&
+                shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+            runOnUiThread(() -> requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},2));
+        } else if (on && (!alerts.allowed() || alerts.blocked() || (soundSwitch && alerts.muted()))) {
+            alertSettings();
         }
-        @JavascriptInterface public void scan() {runOnUiThread(Main.this::scan);}
-        @JavascriptInterface public void pair(String s) {runOnUiThread(() -> Main.this.pair(s.trim()));}
-        @JavascriptInterface public void forget() {
-            runOnUiThread(() -> {
-                prefs.edit().clear().apply();
-                stopService(new Intent(Main.this,Link.class));
-                getSystemService(NotificationManager.class).cancelAll();
-            });
-        }
-        @JavascriptInterface public void request(String json) {
-            Link link = Link.instance;
-            if (link != null) link.request(json);
-            else event("{\"type\":\"offline\",\"message\":\"连接已暂停\"}");
-        }
-        @JavascriptInterface public boolean unread(String id,String turn) {
-            return !turn.isEmpty() && prefs.getString("dot:"+id,"").equals(turn);
-        }
-        @JavascriptInterface public void visible(String id) {
-            if (!foreground) return;
-            Link.visible = id;
-            if (id.isEmpty()) return;
-            prefs.edit().remove("dot:"+id).apply();
-            getSystemService(NotificationManager.class).cancel(id,2);
-        }
+    }
+    void forget() {
+        runOnUiThread(() -> {
+            prefs.edit().clear().apply();
+            stopService(new Intent(Main.this,Link.class));
+            getSystemService(NotificationManager.class).cancelAll();
+        });
+    }
+    boolean unread(String id,String turn) {
+        return !turn.isEmpty() && prefs.getString("dot:"+id,"").equals(turn);
+    }
+    void visible(String id) {
+        if (!foreground) return;
+        Link.visible = id;
+        if (id.isEmpty()) return;
+        prefs.edit().remove("dot:"+id).apply();
+        getSystemService(NotificationManager.class).cancel(id,2);
     }
 }

@@ -29,6 +29,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Compile iOS for simulator validation
+        if: matrix.target == 'macOS-arm64'
+        working-directory: src
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          xcodebuild -quiet -project ios/CodexRemote.xcodeproj -target CodexRemote -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO SYMROOT="$RUNNER_TEMP/ios" OBJROOT="$RUNNER_TEMP/ios-obj" build
       - name: Test and package
         working-directory: src
         shell: bash

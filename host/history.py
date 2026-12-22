@@ -4,36 +4,25 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from urllib.parse import unquote
+from media import local_path, media_links, safe_path
 
 
 DOCUMENT = re.compile(r"(?<!!)(\[[^\]\n]{1,256}\]\()<?([^()\r\n<>]{1,1024}\.(?:md|txt))>?\)", re.I)
 
 
-def document_links(text, ordinal):
-    # Send an item and offset, never accept a filesystem path from the phone.
-    return DOCUMENT.sub(lambda m: f"{m[1]}#doc-{ordinal}-{m.start()})", text)
+def document_links(text, ordinal, media=False):
+    # Offsets refer to the original message, even when it mixes documents, photos and videos.
+    edits = [(m.start(), m.end(), f"{m[1]}#doc-{ordinal}-{m.start()})") for m in DOCUMENT.finditer(text)]
+    if media:
+        edits.extend(media_links(text, ordinal))
+    for start, end, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[end:]
+    return text
 
 
 def read_document(cwd, link):
-    root = Path(cwd.removeprefix("\\\\?\\"))
-    raw = re.sub(r"^file://(?=/)", "", unquote(link), flags=re.I)
-    if os.name == "nt":
-        raw = re.sub(r"^/(?=[a-z]:/)", "", raw, flags=re.I)
-    file = Path(raw)
-    if (not root.is_absolute() or raw.startswith("//") or root == Path(root.anchor)
-            or root == Path.home() or file.drive and file.drive.lower() != root.drive.lower()
-            or ":" in raw[len(file.drive):] or ".." in file.parts
-            or os.name == "nt" and (not re.fullmatch("[a-zA-Z]:", root.drive) or os.path.isreserved(raw))):
-        raise ValueError("只能预览当前工作目录里的文档。")
-    path = root / file
-    if not path.is_relative_to(root) or any(part.startswith(".") for part in path.relative_to(root).parts):
-        raise ValueError("只能预览当前工作目录里的文档。")
     try:
-        for part in path.relative_to(root).parts:
-            root = root / part
-            if root.is_symlink() or root.is_junction():
-                raise ValueError("不支持预览快捷方式或链接目录。")
+        path = safe_path(cwd, local_path(link))
         if not path.is_file() or path.suffix.lower() not in (".txt", ".md"):
             raise ValueError("找不到文档，文件可能已移动或删除。")
         with path.open("rb") as f:
@@ -208,14 +197,14 @@ class History:
                     return cwd, link[2]
         raise ValueError("文档链接已失效，请重新打开聊天。")
 
-    def page(self, tid, before=2**63-1, limit=12):
+    def page(self, tid, before=2**63-1, limit=12, *, media=False):
         rows = self.history.execute("""
           SELECT turn_id,status,duration_ms,started_at,completed_at,rollout_ordinal,error_json
           FROM thread_turns WHERE thread_id=? AND rollout_ordinal<?
           ORDER BY rollout_ordinal DESC LIMIT ?""", (tid, before, limit+1)).fetchall()
         turns = []
         for row in rows[:limit]:
-            msgs, steps, answers = [], [], []
+            msgs, steps, answers, inputs = [], [], [], []
             items = self.history.execute("""
               SELECT item_type, rollout_ordinal, CASE WHEN item_type IN ('imageGeneration','imageView') THEN NULL
                 ELSE item_json END FROM thread_items
@@ -226,13 +215,19 @@ class History:
             for kind, ordinal, data in items:
                 item = json.loads(data) if data else {"type": kind}
                 if kind == "agentMessage":
-                    item["text"] = document_links(item["text"], ordinal)
+                    item["text"] = document_links(item["text"], ordinal, media)
+                if media and kind == "imageGeneration":
+                    answers.append(f"![生成图片](#image-{ordinal}-g)")
                 if kind == "userMessage":
                     msg = "\n".join(q.get("text", "") for q in item["content"] if q["type"] == "text")
-                    text = question(msg) or "［附件］"
+                    photos = [f"#image-{ordinal}-u{i}" for i, q in enumerate(item["content"])
+                              if media and (q["type"] == "localImage" or
+                                            q["type"] == "image" and q.get("url", "").startswith("data:image/"))]
+                    text = question(msg) or ("" if photos else "［附件］")
                     if steps:
-                        steps.append({"message": text})
+                        steps.append({"message": text, **({"images": photos} if photos else {})})
                     else:
+                        inputs.extend(dict(index=len(msgs), key=photo) for photo in photos)
                         msgs.append(text)
                 elif kind == "agentMessage" and item.get("phase") != "commentary":
                     answers.append(item["text"])
@@ -247,4 +242,6 @@ class History:
             turns.append(dict(id=row["turn_id"], seq=row["rollout_ordinal"], user=msgs,
                               steps=steps, answer="\n\n".join(answers), status=status,
                               ms=row["duration_ms"], start=row["started_at"]))
+            if media:
+                turns[-1]["inputs"] = inputs
         return {"turns": turns[::-1], "more": len(rows) > limit}

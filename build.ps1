@@ -15,6 +15,14 @@ if (!$HostOnly) {
     if (!(Test-Path "$deps/core.jar")) {
         Invoke-WebRequest https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar -OutFile "$deps/core.jar"
     }
+    $libs=@("$deps/core.jar")
+    foreach ($artifact in 'commonmark','commonmark-ext-gfm-tables','commonmark-ext-gfm-strikethrough') {
+        $file="$artifact-0.22.0.jar"
+        if (!(Test-Path "$deps/$file")) {
+            Invoke-WebRequest "https://repo.maven.apache.org/maven2/org/commonmark/$artifact/0.22.0/$file" -OutFile "$deps/$file"
+        }
+        $libs+="$deps/$file"
+    }
     & "$bt/aapt2$exe" compile --dir "$src/res" -o "$out/res.zip"
     $variant=@()
     $manifest="$src/AndroidManifest.xml"
@@ -24,12 +32,12 @@ if (!$HostOnly) {
             Set-Content "$out/AndroidManifest.xml" -Encoding utf8
         $manifest="$out/AndroidManifest.xml"
     }
-    & "$bt/aapt2$exe" link -I $android -o "$out/base.apk" -A "$src/assets" --manifest $manifest --java "$out/gen" @variant "$out/res.zip"
+    & "$bt/aapt2$exe" link -I $android -o "$out/base.apk" -A "$src/notices" --manifest $manifest --java "$out/gen" @variant "$out/res.zip"
     $files=Get-ChildItem "$src/java","$out/gen" -Recurse -Filter '*.java'
     $boot=$android,"$bt/core-lambda-stubs.jar" -join [IO.Path]::PathSeparator
-    javac -encoding UTF-8 -g:none -source 8 -target 8 -bootclasspath $boot -cp "$deps/core.jar" -d "$out/obj" $files.FullName
+    javac -encoding UTF-8 -g:none -source 8 -target 8 -bootclasspath $boot -cp ($libs -join [IO.Path]::PathSeparator) -d "$out/obj" $files.FullName
     jar cf "$out/classes.jar" -C "$out/obj" .
-    & "$bt/$d8" --release --min-api 26 --lib $android --output "$out/dex" "$out/classes.jar" "$deps/core.jar"
+    & "$bt/$d8" --release --min-api 26 --lib $android --output "$out/dex" "$out/classes.jar" @libs
     jar uf "$out/base.apk" -C "$out/dex" classes.dex
     $apk=if ($Preview) {"$build/preview-unsigned.apk"} else {"$build/CodexRemote-unsigned.apk"}
     & "$bt/zipalign$exe" -f 4 "$out/base.apk" $apk

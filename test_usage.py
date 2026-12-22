@@ -57,4 +57,16 @@ with tempfile.TemporaryDirectory() as tmp:
         pass
     else:
         raise AssertionError("invalid update request accepted")
-    print("OK: usage, cache, per-call pricing, quota expiry and local release selection")
+    release = updates.RELEASE_PAGE.removesuffix("latest")
+    tag = release + "tag/v1.0.10"
+    for target in ("Windows-x64", "macOS-arm64", "macOS-x86_64"):
+        assert updates.desktop_release(tag, "1.0.9", target) == (
+            "1.0.10", release + f"download/v1.0.10/CodexRemote-1.0.10-{target}.zip")
+        assert updates.desktop_release(tag, "1.0.10", target) == ("1.0.10", None)
+    for bad in (tag.replace("github.com", "example.org"), tag + "-rc1", tag + "/other"):
+        try:
+            updates.desktop_release(bad, "1.0.9", "Windows-x64")
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    print("OK: usage, cache, per-call pricing, quota expiry, local and GitHub release selection")

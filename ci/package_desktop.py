@@ -25,7 +25,7 @@ def run(*args):
 options = ["--onedir", "--osx-bundle-identifier", "studio.minigames.codexremote.connect"] if mac else ["--onefile"]
 run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--windowed", *options, "--noupx",
     "--name", name, "--log-level", "WARN", "--distpath", out, "--specpath", out, "--workpath", out/"pkg",
-    "--exclude-module", "PIL", "--exclude-module", "numpy", "--exclude-module", "cv2",
+    "--exclude-module", "numpy", "--exclude-module", "cv2",
     "--exclude-module", "matplotlib", src/"host/desktop.py")
 
 target = "macOS-" + platform.machine() if mac else "Windows-x64"
@@ -35,7 +35,7 @@ if mac:
     plist = app / "Contents/Info.plist"
     info = plistlib.loads(plist.read_bytes())
     info.update(CFBundleVersion=version, CFBundleShortVersionString=version,
-                NSLocalNetworkUsageDescription="允许已配对的 Android 手机通过局域网连接此 Mac 上的 Codex。")
+                NSLocalNetworkUsageDescription="允许已配对的移动设备通过局域网连接此 Mac 上的 Codex。")
     plist.write_bytes(plistlib.dumps(info))
     for doc in [src/"README.md", *(src/"licenses").iterdir(), *(src/"docs").glob("*.png")]:
         if not doc.name.startswith("pywin32"):

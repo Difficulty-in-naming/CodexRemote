@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import hashlib
 import os
 import queue
 import ssl
@@ -12,8 +13,12 @@ sys.path.insert(0, str(Path(__file__).parent / "host"))
 import desktop
 from desktop import Bridge, identity
 from history import document_links, read_document
-from server import line
+from server import line, tail_delta, HEARTBEAT
+import server
+from unittest.mock import patch
 import updates
+from media import prepare
+from PIL import Image
 
 
 def documents(tmp):
@@ -33,10 +38,34 @@ def documents(tmp):
         raise AssertionError(bad)
 
 
+def attachments(tmp):
+    photo = tmp / "示例 (1).png"
+    photo.write_bytes((Path(__file__).parent/"docs/list.png").read_bytes())
+    text = f"图 ![预览]({photo.as_uri()}) [清单](列表.txt) [录像](a.mp4) ![远程](https://example.org/b.png)"
+    item = dict(type="agentMessage", text=text)
+    result = document_links(text, 42, media=True)
+    assert "#image-42-2" in result and f"#video-42-{text.index('[录像]')}" in result
+    assert f"#doc-42-{text.index('[清单]')}" in result and "https://example.org/b.png" in result
+    assert "#image" not in document_links(text, 42)
+    stream, size, ext = prepare(tmp, "chat", tmp, "#image-42-2", item, True)
+    with stream, Image.open(stream) as thumb:
+        assert max(thumb.size) <= 720 and size > 0 and thumb.format.lower() == ext
+        thumb.load()
+    for key, raw in (("#video-42-2",text), ("#image-42-0",text),
+                     ("#image-42-0","![x](../other.png)"), ("#image-42-0","![x](//server/x.png)")):
+        try:
+            prepare(tmp, "chat", tmp, key, dict(item, text=raw), False)
+        except ValueError:
+            continue
+        raise AssertionError(key)
+    print("OK: mixed media offsets, thumbnail decoding and local access boundaries")
+
+
 async def handover(tmp, bridge, tls, client, port, old):
     # Exercise the real listener switch on loopback without creating a Tk window.
     win = desktop.Window.__new__(desktop.Window)
     win.bridge, win.token, win.ctx = bridge, bridge.token, tls
+    win.pin = bridge.pin
     win.store, win.address_file = tmp, tmp/"address.txt"
     win.messages, win.listener = queue.Queue(), None
     previous, desktop.PORT = desktop.PORT, port
@@ -60,6 +89,122 @@ async def handover(tmp, bridge, tls, client, port, old):
     print("OK: temporary port retired; original port reclaimed; authenticated session survived")
 
 
+async def compact_sync(port, client, bridge):
+    async def connect(since=0):
+        r, w = await asyncio.open_connection("127.0.0.1", port, ssl=client,
+                                              server_hostname="Codex Remote", limit=8*1024*1024)
+        w.write(line(dict(token=bridge.token, compact=True, since=since)))
+        assert json.loads(await r.readline()) == dict(type="ready", compact=True)
+        return r, w
+
+    async def read(kind):
+        msg = json.loads(await asyncio.wait_for(r.readline(), 3))
+        assert msg["type"] == kind, (msg["type"], kind)
+        return msg
+
+    assert HEARTBEAT == 300
+    # Accelerate just this connection's idle timer.
+    with patch.object(server, "HEARTBEAT", .15):
+        r, w = await connect()
+        assert await read("ping") == dict(type="ping")
+    w.close()
+    await w.wait_closed()
+    r, w = await connect()
+    try:
+        # Drive this test bridge's in-memory projection, never change local history.
+        bridge.last = float("inf")
+        row = next(v for v in bridge.chats.values() if v["status"]=="completed")
+        tid = row["id"]
+        def change(**fields):
+            bridge.chats = {**bridge.chats, tid:dict(row, **fields)}
+        change(status="inProgress")
+        bridge.codex.preview[tid] = {"text":"开头"*1000}
+        w.write(line(dict(op="open", id=tid)))
+        await read("list")
+        page = await read("page")
+        await read("usage")
+        bridge.codex.preview[tid]["text"] += "新片段🧩"
+        w.write(line(dict(op="follow", id=tid, enabled=True)))
+        delta = await read("delta")
+        assert delta == dict(type="delta", id=tid, turn=row["turn"], base=page["revision"], liveAppend="新片段🧩")
+        change(status="inProgress",name="仅改标题")
+        w.write(line(dict(op="follow", id=tid, enabled=False)))
+        assert (await read("rows"))["rows"] == [bridge.chats[tid]]
+        bridge.codex.preview[tid]["text"] += "翻历史时不发"
+        w.write(line(dict(op="open", id="", suspend=True)))
+        # An invalid id is a barrier: no progress, usage or list packet may precede the reply.
+        w.write(line(dict(op="open", id="invalid")))
+        await read("error")
+        bridge.codex.approvals[tid] = dict(key=5, reason="私密", detail="命令")
+        change(status="inProgress", name="已改名")
+        w.write(line(dict(op="follow", id=tid, enabled=True)))
+        event = await read("approval")
+        assert event["key"] == 5 and "reason" not in event and "detail" not in event
+        bridge.codex.approvals.clear()
+        bridge.codex.preview.clear()
+        change(status="completed")
+        w.write(line(dict(op="open", id="", suspend=True)))
+        event = await read("completed")
+        assert event["id"] == tid and event["turn"] == row["turn"] and "rows" not in event
+        w.write(line(dict(op="open", id=tid, sync=True)))
+        await read("list")
+        assert (await read("page"))["revision"] > page["revision"]
+        await read("usage")
+        print("Compact TLS: %d-byte delta, %d-byte completion, suspended list, approval, resume and idle ping"
+              % (len(line(delta)), len(line(event))))
+    finally:
+        bridge.last = 0
+        w.close()
+        await w.wait_closed()
+    old = dict(turn=dict(steps=[1,2], answer="原文"), live=dict(text="长文本"))
+    new = dict(turn=dict(steps=[1,3], answer="原文后缀"), live=dict(text="改写"))
+    assert tail_delta(old,new) == dict(answerAppend="后缀",stepsFrom=1,steps=[3],live=new["live"])
+
+
+async def ip_pair(port, client, bridge):
+    original = bridge.status
+    events = asyncio.Queue()
+    bridge.status = events.put_nowait
+    try:
+        for mode in ("deny", "mismatch", "cancel", "phone-first", "computer-first"):
+            bridge.next_pair = 0
+            r, w = await asyncio.open_connection("127.0.0.1", port, ssl=client, server_hostname="Codex Remote")
+            w.write(line(dict(op="pair")))
+            first = json.loads(await r.readline())
+            assert set(first) == {"type","nonce"} and first["type"] == "verify"
+            cert = w.get_extra_info("ssl_object").getpeercert(binary_form=True)
+            pin = base64.urlsafe_b64encode(hashlib.sha256(cert).digest()).decode().rstrip("=")
+            code = hashlib.sha256((pin+":"+first["nonce"]).encode()).hexdigest()[:12].upper()
+            kind, ip, match, prompt = await events.get()
+            assert (kind,ip,match) == ("pair","127.0.0.1",code)
+            if mode == "deny":
+                prompt.set_result(False)
+            elif mode == "cancel":
+                w.close()
+            else:
+                if mode != "phone-first":
+                    prompt.set_result(True)
+                if mode == "computer-first":
+                    await asyncio.sleep(0)
+                    assert not r._buffer and not r.at_eof()
+                w.write(line(dict(op="confirm", code="wrong" if mode=="mismatch" else code)))
+                if mode == "phone-first":
+                    await w.drain()
+                    await asyncio.sleep(0)
+                    assert not r._buffer and not r.at_eof()
+                    prompt.set_result(True)
+            if mode.endswith("-first"):
+                assert json.loads(await r.readline()) == dict(type="paired",token=bridge.token)
+            elif mode != "cancel":
+                assert not await r.read()
+            assert await events.get() == ("dismiss",prompt)
+            w.close()
+            await w.wait_closed()
+        print("OK: TLS IP pairing, both approval orders, denial, cancellation and mismatch")
+    finally:
+        bridge.status = original
+
+
 async def check(tmp):
     tls, fingerprint, token = identity(tmp)
     assert identity(tmp)[1:] == (fingerprint, token)
@@ -67,6 +212,7 @@ async def check(tmp):
         assert (tmp / "pairing.bin").stat().st_mode & 0o077 == 0
     home = Path(os.environ.get("CODEX_HOME", Path.home()/".codex"))
     bridge = Bridge(home, token, lambda msg: None)
+    bridge.pin = fingerprint
     await bridge.codex.connect()
     result = await bridge.codex.call("thread/list", limit=5, sortKey="updated_at",useStateDbOnly=True)
     assert "data" in result
@@ -96,12 +242,15 @@ async def check(tmp):
                 stats=json.loads(await r.readline())
                 assert stats["type"]=="usage" and stats["id"]==tid
                 assert set(stats)<=set("type id tps hit usd partial remaining".split())
-                assert first["modelPicker"]
+                assert first["modelPicker"] and first["predictions"]
                 w.write(line(dict(op="models",id=tid)))
                 menu=json.loads(await r.readline())
                 assert menu["type"]=="models" and menu["choices"]
                 assert all({"id","name","levels","auto","default"}==set(m) for m in menu["choices"])
                 print("Model choices:",len(menu["choices"]))
+                w.write(line(dict(op="predict",id=tid,turn=page["turns"][-1]["id"],model="not-a-model")))
+                rejected=json.loads(await r.readline())
+                assert rejected["type"]=="error" and rejected["op"]=="predict"
                 if any(updates.RELEASES.glob("CodexRemote-*-preview.apk")):
                     w.write(line(dict(op="checkUpdate")))
                     check=json.loads(await r.readline())
@@ -111,12 +260,18 @@ async def check(tmp):
                     apk=updates.RELEASES / f"CodexRemote-{check['version']}-preview.apk"
                     assert base64.b64decode(packet["apk"])==apk.read_bytes()
                     print("TLS update:",check["version"],apk.stat().st_size)
+                w.write(line(dict(op="open",id="",suspend=True)))
+                w.write(line(dict(op="open",id=tid)))
+                assert json.loads(await r.readline())["type"]=="page"
+                assert json.loads(await r.readline())["type"]=="usage"
                 w.write(line({"op":"send","id":"not-a-real-id","text":"reject"}))
                 assert json.loads(await r.readline())["type"]=="error"
             else:
                 assert first["type"]=="denied"
             w.close()
             await w.wait_closed()
+        await ip_pair(port, client, bridge)
+        await compact_sync(port, client, bridge)
         await handover(tmp, bridge, tls, client, port, srv)
     await bridge.codex.close()
     print("OK: TLS, pairing, local CLI, thread list, message history and invalid ID rejection")
@@ -125,4 +280,5 @@ async def check(tmp):
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:
         documents(Path(d))
+        attachments(Path(d))
         asyncio.run(asyncio.wait_for(check(Path(d)),20))

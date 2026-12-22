@@ -14,11 +14,11 @@ final class Alerts {
     Alerts(Context c) {
         manager = c.getSystemService(NotificationManager.class);
         options = c.getSharedPreferences("alerts", 0);
-        NotificationChannel audible = new NotificationChannel(SOUND, "聊天完成", NotificationManager.IMPORTANCE_HIGH);
+        NotificationChannel audible = new NotificationChannel(SOUND, "完成与授权", NotificationManager.IMPORTANCE_HIGH);
         audible.setSound(Settings.System.DEFAULT_NOTIFICATION_URI,
                 new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
         manager.createNotificationChannel(audible);
-        NotificationChannel quiet = new NotificationChannel(SILENT, "聊天完成（静音）", NotificationManager.IMPORTANCE_LOW);
+        NotificationChannel quiet = new NotificationChannel(SILENT, "完成与授权（静音）", NotificationManager.IMPORTANCE_LOW);
         quiet.setSound(null, null);
         quiet.enableVibration(false);
         manager.createNotificationChannel(quiet);

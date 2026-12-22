@@ -1,4 +1,7 @@
 import base64
+import platform
+import urllib.error
+import urllib.request
 import re
 import sys
 from pathlib import Path
@@ -30,3 +33,41 @@ def update_package(req, release=False):
             raise ValueError("安装包大小异常，请在电脑上检查 APK。")
         packet["apk"] = base64.b64encode(apk).decode("ascii")
     return packet
+
+
+REPOSITORY = "Difficulty-in-naming/CodexRemote"
+RELEASE_PAGE = f"https://github.com/{REPOSITORY}/releases/latest"
+
+
+def desktop_release(location, current, target):
+    match = re.fullmatch(re.escape(f"https://github.com/{REPOSITORY}/releases/tag/v")
+                         + r"(\d{1,6}\.\d{1,6}\.\d{1,6})/?", location)
+    if not match:
+        raise ValueError("GitHub 未返回有效的正式版本。")
+    version = match[1]
+    if tuple(map(int, version.split("."))) <= tuple(map(int, current.split("."))):
+        return version, None
+    name = f"CodexRemote-{version}-{target}.zip"
+    return version, f"https://github.com/{REPOSITORY}/releases/download/v{version}/{name}"
+
+
+def check_desktop(current):
+    target = "macOS-" + platform.machine() if sys.platform == "darwin" else "Windows-x64"
+
+    def head(url):
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": f"CodexRemote/{current}"})
+        with urllib.request.urlopen(req, timeout=12) as response:
+            return response.geturl()
+
+    # The public latest-release redirect doesn't require an API token or a JSON API quota.
+    try:
+        version, url = desktop_release(head(RELEASE_PAGE), current, target)
+        if url:
+            head(url)
+        return version, url
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            raise ValueError("GitHub 请求受限，请稍后再试。") from exc
+        raise ValueError(f"GitHub 返回 {exc.code}，请检查发布页。") from exc
+    except OSError as exc:
+        raise ValueError("无法读取 GitHub 版本信息，请检查网络。") from exc

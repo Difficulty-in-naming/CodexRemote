@@ -144,4 +144,6 @@ if __name__ == "__main__":
             if key.upper().startswith(("CODEX_", "OPENAI_")):
                 del os.environ[key]
         os.environ["CODEX_HOME"] = tmp
+        # An unrelated marketplace clone can keep the temporary home locked on Windows.
+        (Path(tmp)/"config.toml").write_text("[features]\nplugins = false\n", encoding="utf-8")
         asyncio.run(asyncio.wait_for(check(Path(tmp)), 45))

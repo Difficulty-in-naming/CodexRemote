@@ -1,0 +1,394 @@
+package studio.minigames.codexremote;
+
+import android.app.AlertDialog;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.view.*;
+import android.view.inputmethod.EditorInfo;
+import android.widget.*;
+import java.util.*;
+import org.json.*;
+import static studio.minigames.codexremote.Views.*;
+
+final class Composer extends LinearLayout {
+    private final NativeUi ui;
+    private final Main a;
+    private final LinearLayout queue, ghost, stats;
+    final EditText input;
+    private final TextView suggestion, model, effort, submit;
+    private JSONObject selection, sentSelection, usage;
+    private String sentKey="", sentText="", ticket="", prediction="", queueKey="";
+    private JSONArray queued=new JSONArray();
+    private boolean loading, canStop, ownQueue;
+
+    Composer(NativeUi ui) {
+        super(ui.a);
+        this.ui=ui;
+        a=ui.a;
+        setOrientation(VERTICAL);
+        ui.pad(this,14,8);
+        queue=ui.column();
+        ScrollView queueBox=new ScrollView(a) {
+            protected void onMeasure(int w,int h) {
+                super.onMeasure(w,MeasureSpec.makeMeasureSpec(ui.dp(126),MeasureSpec.AT_MOST));
+            }
+        };
+        queueBox.addView(queue);
+        addView(queueBox,FILL,FIT);
+        LinearLayout editor=ui.column();
+        editor.setBackground(ui.rounded(0xff28282a,22));
+        ui.pad(editor,8,5);
+        addView(editor,FILL,FIT);
+        FrameLayout entry=new FrameLayout(a);
+        editor.addView(entry,FILL,FIT);
+        input=ui.edit("输入消息");
+        input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setSingleLine(false);
+        input.setMaxLines(6);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(16000)});
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        input.setBackground(null);
+        input.setContentDescription("输入消息");
+        ui.pad(input,8,9);
+        input.setMinHeight(ui.dp(44));
+        entry.addView(input,FILL,FIT);
+        ghost=ui.row();
+        suggestion=ui.text("",ui.font,0xff939398);
+        suggestion.setSingleLine();
+        suggestion.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        ui.pad(suggestion,8,0);
+        ui.flex(ghost,suggestion);
+        TextView fill=ui.icon("↵","填入预测，不发送",()->{
+            if (!prediction.isEmpty() && input.length()==0) {
+                String text=prediction;
+                prediction="";
+                input.setText(text);
+                input.setSelection(input.length());
+            }
+        });
+        fill.setTextSize(17);
+        fill.setTextColor(MUTED);
+        ghost.addView(fill,ui.dp(42),ui.dp(42));
+        entry.addView(ghost,FILL,ui.dp(44));
+        ghost.setVisibility(GONE);
+        LinearLayout bar=ui.row();
+        editor.addView(bar);
+        model=ui.button("跟随 Codex",()->pick(false));
+        effort=ui.button("思考深度",()->pick(true));
+        for (TextView v:new TextView[]{model,effort}) {
+            v.setTextColor(0xffccccd1);
+            v.setSingleLine();
+            v.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        }
+        model.setGravity(Gravity.CENTER_VERTICAL);
+        ui.flex(bar,model);
+        bar.addView(effort);
+        ui.space(bar,4);
+        submit=ui.icon("↑","发送",()->{
+            if (canStop) ui.send("stop","turn",str(ui.thread(),"turn"));
+            else submit("send",false);
+        });
+        bar.addView(submit,ui.dp(36),ui.dp(36));
+        stats=ui.row();
+        stats.setPadding(0,ui.dp(8),0,0);
+        addView(stats,FILL,FIT);
+        ui.watch(input,text->{
+            if (!loading && !ui.draftKey().isEmpty()) a.save("draft:"+ui.draftKey(),text);
+            if (!loading) update();
+        });
+        input.setOnFocusChangeListener((v,focus)->{ if (focus && ui.transcript.following) ui.transcript.end(); });
+        input.setOnEditorActionListener((v,action,event)->{
+            if (event!=null && event.isShiftPressed()) return false;
+            if (action!=EditorInfo.IME_ACTION_SEND && (event==null || event.getKeyCode()!=KeyEvent.KEYCODE_ENTER)) return false;
+            if (event==null || (event.getAction()==KeyEvent.ACTION_DOWN && event.getRepeatCount()==0)) submit("send",false);
+            return true;
+        });
+        restyle();
+    }
+
+    boolean waiting() { return !sentKey.isEmpty(); }
+
+    void restyle() {
+        input.setTextSize(ui.font);
+        suggestion.setTextSize(ui.font);
+        model.setTextSize(Math.max(12,ui.font-1));
+        effort.setTextSize(Math.max(12,ui.font-1));
+        usage(usage);
+    }
+
+    void reset() {
+        ticket=prediction=queueKey="";
+        queue(new JSONArray());
+        loading=true;
+        input.setText(a.saved("draft:"+ui.draftKey()));
+        input.setSelection(input.length());
+        loading=false;
+        String pref=a.saved("pick:"+ui.draftKey());
+        selection=null;
+        if (!pref.isEmpty()) try { selection=new JSONObject(pref); }
+        catch (JSONException bad) { a.save("pick:"+ui.draftKey(),""); }
+        usage(null);
+        update();
+    }
+
+    void offline() {
+        if (waiting()) ui.toast("连接中断，请核对记录后再发送");
+        sentKey=queueKey=ticket=prediction="";
+        queue(queued);
+        update();
+    }
+
+    private static String number(JSONObject o,String k,String pattern) {
+        return o==null || o.isNull(k)?"—":String.format(Locale.ROOT,pattern,o.optDouble(k));
+    }
+    void usage(JSONObject m) {
+        usage=m;
+        stats.removeAllViews();
+        String cost="会话 —";
+        if (m!=null && !m.isNull("usd")) {
+            double usd=m.optDouble("usd");
+            cost=(m.optBoolean("partial")?"部分约 ":"会话约 ")+(usd>0 && usd<.0001?"<$0.0001":
+                    number(m,"usd",usd>0 && usd<.01?"$%.4f":"$%.2f"));
+        }
+        String[] values={number(m,"tps","%.0f")+" tok/s","缓存命中 "+number(m,"hit","%.2f")+"%",
+                cost,"剩余 "+number(m,"remaining","%.0f")+"%"};
+        int i=0;
+        for (String value:values) {
+            TextView t=ui.text(value,12,i==0?0xffeab16c:i==3?0xffa1d2f7:MUTED);
+            t.setGravity(Gravity.CENTER);
+            t.setMaxLines(2);
+            stats.addView(t,new LayoutParams(0,FIT,i==1 || i==2?1.3f:1f));
+            i++;
+        }
+    }
+
+    void queue(JSONArray items) {
+        queued=items;
+        queue.removeAllViews();
+        boolean own=running(ui.thread()) && ui.thread().optBoolean("mine");
+        ownQueue=own;
+        for (int i=0;i<items.length();i++) {
+            JSONObject item=items.optJSONObject(i);
+            LinearLayout line=ui.row();
+            line.setBackground(ui.rounded(SURFACE,14));
+            ui.pad(line,8,3);
+            TextView label=ui.text(str(item,"text")+"\n"+(own?"已排队":"电脑端已排队"),Math.max(12,ui.font-1),WHITE);
+            label.setMaxLines(4);
+            label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            ui.flex(line,label);
+            String key=str(item,"id");
+            if (own && ui.queueActions) line.addView(ui.button("立即发送",()->queuedAction(key,true)));
+            line.addView(ui.button("撤回",()->queuedAction(key,false)));
+            for (int j=1;j<line.getChildCount();j++) line.getChildAt(j).setEnabled(ui.connected && queueKey.isEmpty());
+            ui.put(queue,line,3);
+        }
+    }
+
+    private void queuedAction(String key,boolean now) {
+        if (!ui.connected || !queueKey.isEmpty()) return;
+        queueKey=key;
+        queue(queued);
+        if (now) ui.send("sendNow","key",key,"turn",str(ui.thread(),"turn"));
+        else ui.send("withdraw","key",key);
+    }
+
+    private String value(String k) {
+        for (JSONObject item:new JSONObject[]{selection,ui.thread(),ui.menu})
+            if (!str(item,k).isEmpty()) return str(item,k);
+        return "";
+    }
+    private JSONObject choice(String id) {
+        JSONArray choices=array(ui.menu,"choices");
+        for (int i=0;i<choices.length();i++) {
+            JSONObject item=choices.optJSONObject(i);
+            if (str(item,"id").equals(id)) return item;
+        }
+        return null;
+    }
+    static List<String> levels(JSONObject item) {
+        List<String> result=new ArrayList<>();
+        JSONArray list=array(item,"levels");
+        for (int i=0;i<list.length();i++) result.add(list.optString(i));
+        if (item!=null && item.optBoolean("auto") && !result.contains("auto")) result.add(0,"auto");
+        return result;
+    }
+    private String depth(String level) {
+        switch (level) {
+            case "low":return "低"; case "minimal":return "最低"; case "none":return "关闭";
+            case "medium":return "中"; case "high":return "高"; case "xhigh":return "极高";
+            case "persistent":return "持续"; case "auto":return "Auto"; case "":return "思考深度";
+            default:return level;
+        }
+    }
+    private void select(JSONObject pick) {
+        selection=pick;
+        a.save("pick:"+ui.draftKey(),pick==null?"":pick.toString());
+        update();
+    }
+    void models() {
+        if (selection!=null) {
+            JSONObject selected=choice(str(selection,"model"));
+            List<String> levels=levels(selected);
+            if (selected==null || (!levels.isEmpty() && !levels.contains(str(selection,"effort")))) {
+                select(null);
+                ui.toast("之前的模型或思考深度已不可用，已改为跟随 Codex。");
+            }
+        }
+        update();
+    }
+    private void pick(boolean depth) {
+        if (!ui.connected || !ui.canPick) { ui.toast("请先连接支持模型选择的电脑端"); return; }
+        if (ui.menu==null) { ui.send("models"); ui.toast("正在读取模型，请稍后重试"); return; }
+        List<String> labels=new ArrayList<>();
+        List<JSONObject> choices=new ArrayList<>();
+        int index=-1;
+        String id=value("model"), effort=value("effort");
+        if (depth) {
+            for (String level:levels(choice(id))) {
+                if (level.equals(effort)) index=choices.size();
+                labels.add(depth(level));
+                choices.add(obj("model",id,"effort",level));
+            }
+        } else {
+            labels.add("跟随 Codex");
+            choices.add(null);
+            if (selection==null) index=0;
+            JSONArray list=array(ui.menu,"choices");
+            for (int i=0;i<list.length();i++) {
+                JSONObject item=list.optJSONObject(i);
+                if (selection!=null && id.equals(str(item,"id"))) index=i+1;
+                labels.add(str(item,"name"));
+                choices.add(obj("model",str(item,"id"),"effort",levels(item).contains(effort)?effort:item.opt("default")));
+            }
+        }
+        if (labels.isEmpty()) { ui.toast("当前模型没有可选档位"); return; }
+        String title=depth?"思考深度":"选择模型";
+        if (running(ui.thread())) title+=" · 排队沿用当前设置";
+        new AlertDialog.Builder(a).setTitle(title).setSingleChoiceItems(labels.toArray(new String[0]),index,
+                (d,i)->{select(choices.get(i)); d.dismiss();}).show();
+    }
+
+    String predictionModel() {
+        String saved=a.saved("predictionModel");
+        return saved.isEmpty()?"gpt-6.3-astra":saved;
+    }
+    private boolean predict() {
+        JSONObject turn=ui.transcript.last();
+        String model=predictionModel(), id=str(turn,"id");
+        boolean ready=a.foreground && ui.connected && ui.canPredict && !ui.current.isEmpty()
+                && input.length()==0 && !waiting() && queued.length()==0 && !"off".equals(model)
+                && "completed".equals(str(ui.thread(),"status")) && "completed".equals(str(turn,"status"))
+                && id.equals(str(ui.thread(),"turn")) && !str(turn,"answer").isEmpty()
+                && levels(choice(model)).contains("low");
+        String key=ui.current+":"+id+":"+model;
+        if (ready && !ticket.equals(key)) {
+            ticket=key;
+            prediction="";
+            ui.send("predict","turn",id,"model",model);
+        }
+        boolean show=ready && !prediction.isEmpty();
+        ghost.setVisibility(show?VISIBLE:GONE);
+        if (show && !prediction.contentEquals(suggestion.getText())) suggestion.setText(prediction);
+        return show;
+    }
+    void predicted(JSONObject m) {
+        if (!ticket.equals(str(m,"id")+":"+str(m,"turn")+":"+str(m,"model"))) return;
+        if (m.has("error")) ui.toast(str(m,"error"));
+        prediction=str(m,"text");
+        update();
+    }
+    void update() {
+        boolean busy=running(ui.thread()), typed=!input.getText().toString().trim().isEmpty();
+        boolean own=busy && ui.thread().optBoolean("mine");
+        if (ownQueue!=own && queued.length()!=0) queue(queued);
+        boolean stop=own && !typed;
+        boolean enabled=ui.connected && !waiting() && (stop || typed);
+        if (canStop!=stop || submit.getBackground()==null) {
+            submit.setText(stop?"■":"↑");
+            submit.setTextSize(stop?16:23);
+            ui.pad(submit,0,0);
+            submit.setTextColor(0xff181818);
+            submit.setBackground(ui.rounded(WHITE,20));
+        }
+        canStop=stop;
+        submit.setEnabled(enabled);
+        submit.setAlpha(enabled?1f:.42f);
+        submit.setContentDescription(stop?"停止":busy?"排队发送":"发送");
+        String hint=predict()?"":busy?"回车排队":"输入消息";
+        if (!hint.contentEquals(input.getHint())) input.setHint(hint);
+        String id=value("model"), label=str(choice(id),"name");
+        if (label.isEmpty()) label=id.isEmpty()?"跟随 Codex":id;
+        label+="  ⌄";
+        String level=depth(value("effort"))+"  ⌄";
+        if (!label.contentEquals(model.getText())) model.setText(label);
+        if (!level.contentEquals(effort.getText())) effort.setText(level);
+    }
+
+    private void submit(String op,boolean inherit) {
+        if (!ui.connected || waiting() || ui.draftKey().isEmpty()) return;
+        String value=input.getText().toString();
+        if (value.trim().isEmpty()) return;
+        sentKey=ui.draftKey();
+        sentText=value;
+        sentSelection=inherit?null:selection;
+        ui.send(op,"text",value.trim(),"project",ui.project.isEmpty()?"-":ui.project,"selection",sentSelection);
+        update();
+        ui.transcript.end();
+    }
+    void receipt(JSONObject m) {
+        String id=str(m,"id"), type=str(m,"type");
+        if ("sent".equals(type)) {
+            String key=sentKey;
+            sentKey="";
+            if (key.isEmpty()) return;
+            if (sentText.equals(a.saved("draft:"+key))) a.save("draft:"+key,"");
+            if (key.equals(ui.draftKey()) && sentText.contentEquals(input.getText())) input.setText("");
+            if (m.has("queuedId") && id.equals(ui.current)) {
+                queued.put(obj("id",str(m,"queuedId"),"text",sentText.trim()));
+                queue(queued);
+            }
+            if (!id.equals(str(m,"origin"))) {
+                if (sentSelection!=null) a.save("pick:"+id,sentSelection.toString());
+                if (str(m,"origin").isEmpty()) a.save("pick:"+key,"");
+                if (key.equals(ui.draftKey())) {
+                    if (ui.rows.containsKey(id)) ui.open(id,""); else ui.pending=id;
+                }
+            }
+        } else if (id.equals(ui.current)) {
+            queueKey="";
+            for (int i=0;i<queued.length();i++) {
+                JSONObject item=queued.optJSONObject(i);
+                if (!str(item,"id").equals(str(m,"key"))) continue;
+                if ("withdrawn".equals(type) && input.length()==0) input.setText(str(item,"text"));
+                queued.remove(i);
+                break;
+            }
+            queue(queued);
+            ui.toast("withdrawn".equals(type)?"已撤回":"已发送到当前对话");
+        }
+        update();
+    }
+    void error(JSONObject m) {
+        String op=str(m,"op"), code=str(m,"code"), msg=str(m,"message");
+        boolean same=sentKey.equals(ui.draftKey()) && !sentKey.isEmpty() && sentText.contentEquals(input.getText());
+        if (op.isEmpty() || op.equals("send") || op.equals("forkSend")) sentKey="";
+        if (op.isEmpty() || op.equals("withdraw") || op.equals("sendNow")) {
+            queueKey="";
+            if (code.equals("unconfirmed") && str(m,"id").equals(ui.current)) {
+                for (int i=0;i<queued.length();i++) {
+                    JSONObject item=queued.optJSONObject(i);
+                    if (str(item,"id").equals(str(m,"key"))) input.append((input.length()>0?"\n":"")+str(item,"text"));
+                }
+            }
+            queue(queued);
+        }
+        update();
+        if (same && (code.equals("writerBusy") || code.equals("settingsBusy"))) {
+            boolean mismatch=code.equals("settingsBusy");
+            AlertDialog.Builder dialog=new AlertDialog.Builder(a).setTitle("消息未发送").setMessage(msg)
+                    .setNegativeButton("取消",null).setPositiveButton(mismatch?"沿用原设置":"重试原聊天",(d,i)->submit("send",mismatch));
+            if (!running(ui.thread())) dialog.setNeutralButton("新建分支发送",(d,i)->submit("forkSend",false));
+            dialog.show();
+        } else ui.toast(msg);
+    }
+}
