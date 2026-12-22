@@ -45,7 +45,7 @@ if mac:
     exe = app/"Contents/MacOS"/name
     run("codesign", "--force", "--sign", "-", "--timestamp=none", app)
     run("codesign", "--verify", "--deep", "--strict", app)
-    run("lipo", "-verify_arch", platform.machine(), exe)
+    run("lipo", exe, "-verify_arch", platform.machine())
     run("ditto", "-c", "-k", "--keepParent", app, archive)
 else:
     exe = out / (name+".exe")

@@ -29,9 +29,9 @@ version = ET.parse("android/AndroidManifest.xml").getroot().attrib["{http://sche
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
     sys.exit("Invalid release version")
 out = Path("../build") / run_id
-subprocess.run(["gh", "run", "download", run_id, "-R", repo, "--dir", out, "--merge"], check=True)
+subprocess.run(["gh", "run", "download", run_id, "-R", repo, "--dir", out], check=True)
 prefix = f"CodexRemote-{version}"
-archives = [out/f"{prefix}-{target}.zip" for target in ("Windows-x64", "macOS-arm64", "macOS-x86_64")]
+archives = [out/target/f"{prefix}-{target}.zip" for target in ("Windows-x64", "macOS-arm64", "macOS-x86_64")]
 for archive in archives:
     with zipfile.ZipFile(archive) as z:
         path = "CodexRemote-Connect.exe" if archive == archives[0] else "CodexRemote-Connect.app/Contents/MacOS/CodexRemote-Connect"
@@ -71,7 +71,7 @@ env["PATH"] = os.environ["CI_BIN"] + ":" + env["JAVA_HOME"] + "/bin:/opt/homebre
 command = shlex.join(["env", *(f"{k}={v}" for k,v in env.items()), "python3", "-c",
                       f"repo={repo!r};sha={sha!r}\n"+verify])
 signed = out / (prefix+".apk")
-with (out/"CodexRemote-unsigned.apk").open("rb") as f:
+with (out/"Android-signing-input/CodexRemote-unsigned.apk").open("rb") as f:
     data = subprocess.check_output(["ssh", "-o", "BatchMode=yes", os.environ["SIGN_HOST"], command], stdin=f)
 if not data.startswith(b"PK"):
     sys.exit("No signed APK received")
