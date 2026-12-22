@@ -1,0 +1,147 @@
+"""Two real app servers, an isolated signed-out Codex home, no access to personal chats."""
+import asyncio
+import json
+import os
+import socket
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent / "host"))
+from server import Bridge, Codex, line
+from models import auto_rules, choose, LEVELS
+
+
+class Desktop(Codex):
+    def unsubscribe(self, tid):
+        # Keep the chat open between turns, as a desktop window does.
+        pass
+
+
+async def wait_unloaded(client, tid):
+    async with asyncio.timeout(8):
+        while tid in (await client.call("thread/loaded/list"))["data"]:
+            await asyncio.sleep(.1)
+
+
+async def check(home):
+    owner = Desktop()
+    await owner.connect()
+    info = await owner.call("thread/start", cwd=str(home), historyMode="paginated", sandbox="read-only")
+    tid = info["thread"]["id"]
+    await owner.call("thread/inject_items", threadId=tid, items=[
+        dict(type="message", role="user", content=[dict(type="input_text", text="writer test")])])
+    await owner.call("thread/name/set", threadId=tid, name="Writer test")
+    bridge = Bridge(home, "", lambda _: None)
+    local, remote = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=local)
+    client, phone = await asyncio.open_connection(sock=remote)
+    session = asyncio.create_task(bridge.session(reader, writer, release=True))
+
+    async def request(op, text="", **params):
+        phone.write(line(dict(op=op, id=tid, text=text, **params)))
+        while True:
+            msg = json.loads(await client.readline())
+            if msg["type"] in ("error", "sent", "withdrawn", "steered"):
+                return msg
+
+    async def shell(server, command):
+        await server.call("thread/shellCommand", threadId=tid, command=command)
+        async with asyncio.timeout(5):
+            while tid not in server.running:
+                await asyncio.sleep(.02)
+
+    async def check_turn(server, text):
+        async with asyncio.timeout(18):
+            while not any(t["user"] == [text] for t in bridge.db.page(tid)["turns"]):
+                await asyncio.sleep(.05)
+            turn = bridge.db.latest(tid)["turn_id"]
+            assert server.running.get(tid) == turn
+            assert not bridge.db.queued(tid)
+            await server.call("turn/interrupt", threadId=tid, turnId=turn)
+            while tid in server.running:
+                await asyncio.sleep(.05)
+        assert [t["user"] for t in bridge.db.page(tid)["turns"]].count([text]) == 1
+        assert set(bridge.db.catalog({})) == {tid}
+
+    try:
+        phone.write(line(dict(op="open", id=tid)))
+        assert (await request("forkSend", "unsolicited"))["type"] == "error"
+        await shell(owner, "Write-Output ready")
+        while tid in owner.running:
+            await asyncio.sleep(.05)
+        assert bridge.db.latest(tid)["status"] == "completed"
+        menu=await bridge.codex.picker(bridge.db,tid)
+        alternative=next(m for m in menu["choices"] if m["id"]!=info["model"] and "high" in m["levels"])
+        selected=dict(model=alternative["id"],effort="high")
+        assert (await request("send","invalid",selection=dict(selected,effort="not-an-effort")))["type"]=="error"
+        assert (await request("send","change model",selection=selected))["code"]=="settingsBusy"
+        assert not bridge.db.queued(tid)
+        start = asyncio.get_running_loop().time()
+        msg = await request("send", "after desktop answer")
+        assert msg["id"] == tid and msg["queuedId"], msg
+        await check_turn(owner, "after desktop answer")
+        print("Idle writer: original chat received the message in %.2fs" %
+              (asyncio.get_running_loop().time() - start))
+        await shell(owner, "Start-Sleep -Milliseconds 1800")
+        msg = await request("send", "withdraw me")
+        assert bridge.db.queued(tid) == [dict(id=msg["queuedId"], text="withdraw me")]
+        assert (await request("sendNow", key=msg["queuedId"], turn=owner.running[tid]))["type"] == "error"
+        assert bridge.db.queued(tid)[0]["id"] == msg["queuedId"]
+        assert (await request("withdraw", key=msg["queuedId"]))["type"] == "withdrawn"
+        assert not bridge.db.queued(tid)
+        assert (await request("send", "during desktop turn"))["queuedId"]
+        await check_turn(owner, "during desktop turn")
+        assert not any("withdraw me" in t["user"] for t in bridge.db.page(tid)["turns"])
+        await owner.call("thread/unsubscribe", threadId=tid)
+        await wait_unloaded(owner, tid)
+        if alternative["auto"]:
+            rules=auto_rules()
+            assert [choose(rules,s,"high",LEVELS) for s in ["翻译","排查报错","重构","数据丢失","继续"]]==["low","medium","high","xhigh","high"]
+            selected["effort"]="auto"
+        result = await request("send", "refactor", selection=selected)
+        assert result == dict(type="sent", origin=tid, id=tid), result
+        async with asyncio.timeout(8):
+            while tid not in bridge.codex.running:
+                await asyncio.sleep(.02)
+        turn = bridge.codex.running[tid]
+        active=(await bridge.codex.call("thread/read",threadId=tid))["thread"]
+        assert active["model"]==selected["model"] and active["reasoningEffort"]=="high"
+        print("Verified turn model / effort:",active["model"],selected["effort"],"->",active["reasoningEffort"])
+        first = (await request("send", "queued first"))["queuedId"]
+        second = (await request("send", "steer this"))["queuedId"]
+        assert [q["id"] for q in bridge.db.queued(tid)] == [first, second]
+        assert (await request("sendNow", key=second, turn="stale"))["type"] == "error"
+        assert (await request("sendNow", key=second, turn=turn)) == dict(type="steered", id=tid, key=second)
+        assert (await request("sendNow", key=second, turn=turn))["type"] == "error"
+        assert bridge.codex.running[tid] == turn
+        assert [q["id"] for q in bridge.db.queued(tid)] == [first]
+        assert (await request("withdraw", key=first))["type"] == "withdrawn"
+        assert tid not in bridge.codex.followups
+        await bridge.codex.call("turn/interrupt", threadId=tid, turnId=turn)
+        await wait_unloaded(bridge.codex, tid)
+        await bridge.codex.call("thread/resume", threadId=tid, excludeTurns=True)
+        await shell(bridge.codex, "Start-Sleep -Milliseconds 900")
+        assert (await request("send", "during mobile turn"))["queuedId"]
+        await check_turn(bridge.codex, "during mobile turn")
+        await wait_unloaded(bridge.codex, tid)
+        await owner.call("thread/resume", threadId=tid, excludeTurns=True)
+        print("OK: desktop queue, withdraw, mobile queue, steer selected item once, stale turn, writer released")
+    finally:
+        phone.close()
+        await session
+        writer.close()
+        await asyncio.gather(owner.close(), bridge.codex.close())
+        bridge.db.state.close()
+        bridge.db.history.close()
+        if bridge.db.queue:
+            bridge.db.queue.close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        for key in list(os.environ):
+            if key.upper().startswith(("CODEX_", "OPENAI_")):
+                del os.environ[key]
+        os.environ["CODEX_HOME"] = tmp
+        asyncio.run(asyncio.wait_for(check(Path(tmp)), 45))

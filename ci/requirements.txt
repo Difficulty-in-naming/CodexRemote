@@ -1,0 +1,4 @@
+cryptography==49.0.0
+qrcode==8.2
+pyinstaller==6.22.3
+pywin32==312; sys_platform == "win32"
