@@ -58,7 +58,21 @@ def attachments(tmp):
         except ValueError:
             continue
         raise AssertionError(key)
-    print("OK: mixed media offsets, thumbnail decoding and local access boundaries")
+    download = tmp / "测试 (1).apk"
+    download.write_bytes(b"package")
+    links = f"[GitHub](https://github.com/demo/README.md) · [下载]({download.as_posix()})"
+    key = f"#file-55-{links.index('[下载]')}"
+    assert document_links(links, 55, True) == f"[GitHub](https://github.com/demo/README.md) · [下载]({key})"
+    stream, length, suffix = prepare(tmp, "chat", tmp, key, dict(type="agentMessage", text=links), False)
+    with stream:
+        assert suffix == "apk" and length == 7 and stream.read() == b"package"
+    for path in ("../secret.apk", "https://example.org/app.apk", "pairing.bin", "report.md"):
+        try:
+            prepare(tmp, "chat", tmp, "#file-55-0", dict(type="agentMessage", text=f"[下载]({path})"), False)
+        except ValueError:
+            continue
+        raise AssertionError(path)
+    print("OK: mixed media offsets, thumbnail decoding and local file boundaries")
 
 
 async def handover(tmp, bridge, tls, client, port, old):
@@ -67,7 +81,7 @@ async def handover(tmp, bridge, tls, client, port, old):
     win.bridge, win.token, win.ctx = bridge, bridge.token, tls
     win.pin = bridge.pin
     win.store, win.address_file = tmp, tmp/"address.txt"
-    win.messages, win.listener = queue.Queue(), None
+    win.messages, win.listener, win.relay_task = queue.Queue(), None, None
     previous, desktop.PORT = desktop.PORT, port
     try:
         launch = asyncio.create_task(win.bind("127.0.0.1", True))
@@ -87,6 +101,68 @@ async def handover(tmp, bridge, tls, client, port, old):
         if win.listener:
             win.listener.close()
     print("OK: temporary port retired; original port reclaimed; authenticated session survived")
+
+
+async def questions(port, client, bridge):
+    # Exercise the real TLS session and JSON-RPC reader without asking a live model or touching its pending requests.
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    cli = bridge.codex
+    events, replies = asyncio.StreamReader(), Mock()
+    cli.proc = SimpleNamespace(stdout=events, stdin=replies)
+    listener = asyncio.create_task(cli.listen())
+    tid = next(row["id"] for row in bridge.chats.values() if row["status"]=="completed")
+    cli.interactive.add(tid)
+    r,w = await asyncio.open_connection("127.0.0.1",port,ssl=client,server_hostname="Codex Remote",limit=8*1024*1024)
+
+    async def read(kind):
+        while True:
+            msg = json.loads(await asyncio.wait_for(r.readline(), 4))
+            if msg["type"] == kind:
+                return msg
+            assert msg["type"] in ("page", "usage", "list", "rows"), msg["type"]
+
+    def ask(seq, blocking):
+        params = dict(threadId=tid, turnId="turn", itemId=str(seq), isBlocking=blocking, questions=[
+            dict(id="theme", question="主题？", header="主题", options=[dict(label="深色",description="")], isOther=False),
+            dict(id="note", question="其他想法？", header="补充", options=None, isOther=True)])
+        events.feed_data(line(dict(method="item/tool/requestUserInput", id=seq, params=params)))
+
+    try:
+        w.write(line(dict(token=bridge.token, compact=True, questions=True)))
+        assert (await read("ready"))["questions"]
+        ask("req1", False)
+        notice = await read("questionNotice")
+        assert "questions" not in notice and notice["id"]==tid
+        w.write(line(dict(op="open", id=tid, sync=True)))
+        prompt = (await read("questions"))["prompt"]
+        assert not prompt["blocking"] and notice["key"]==prompt["key"]
+        ask(2, True)
+        answer = dict(op="answer", id=tid, turn="turn", key=prompt["key"], answers=["错误",None])
+        w.write(line(answer))
+        assert (await read("error"))["op"]=="answer"
+        replies.write.assert_not_called()
+        answer["answers"]=["深色","小一点"]
+        w.write(line(answer))
+        second=(await read("questions"))["prompt"]
+        assert second["blocking"] and second["key"]!=prompt["key"]
+        assert json.loads(replies.write.call_args.args[0]) == dict(id="req1", result=dict(answers={
+            "theme":{"answers":["深色"]}, "note":{"answers":["小一点"]}}))
+        w.write(line(answer))
+        assert (await read("error"))["op"]=="answer" and replies.write.call_count==1
+        w.write(line(dict(answer,key=second["key"],answers=[None,None])))
+        assert (await read("questions"))["prompt"] is None
+        assert json.loads(replies.write.call_args.args[0]) == dict(id=2,result=dict(answers={}))
+        ask(3, True)
+        assert (await read("questions"))["prompt"]
+        events.feed_data(line(dict(method="serverRequest/resolved",params=dict(threadId=tid,requestId=3))))
+        assert (await read("questions"))["prompt"] is None and replies.write.call_count==2
+        print("OK: pending questions, async notice, option/free text, stale answer, skip and external resolution")
+    finally:
+        w.close()
+        await w.wait_closed()
+        events.feed_eof()
+        await listener
 
 
 async def compact_sync(port, client, bridge):
@@ -217,6 +293,46 @@ async def ip_pair(port, client, bridge):
         bridge.status = original
 
 
+async def terminal_session(port, client, bridge):
+    access = os.urandom(16).hex()
+
+    async def connect(expected, **fields):
+        r, w = await asyncio.open_connection("127.0.0.1", port, ssl=client, server_hostname="Codex Remote")
+        w.write(line(dict(op="terminal", token=bridge.token, **fields)))
+        packet = json.loads(await r.readline())
+        assert packet["type"] == expected
+        if expected != "terminal":
+            w.close()
+            await w.wait_closed()
+            return
+        assert Path(packet["cwd"]) == Path.home()
+        return r, w
+
+    await connect("locked", access=access)
+    terminal = bridge.terminal
+    terminal.issue()
+    for _ in range(5):
+        await connect("locked", access=access, code="invalid")
+    assert not terminal.code
+    terminal.issue()
+    code = terminal.code
+    r, w = await connect("terminal", access=access, code=code)
+    assert not terminal.code
+    await connect("locked", access=os.urandom(16).hex(), code=code)
+    for target in ("", "-oProxyCommand=invalid"):
+        w.write(line(dict(op="run", mode="ssh", target=target, command="echo invalid")))
+        assert "error" in json.loads(await r.readline())
+    cmd = "Write-Output '终端正常'" if os.name == "nt" else "echo '终端正常'"
+    w.write(line(dict(op="run", mode="local", command=cmd+"\nexit 7")))
+    result = json.loads(await r.readline())
+    assert result["exit"] == 7 and result["output"].strip() == "终端正常"
+    terminal.revoke()
+    assert not await r.read()
+    w.close()
+    await connect("locked", access=access)
+    print("OK: separate terminal grant, lockout, SSH target validation, command result and revocation")
+
+
 async def check(tmp):
     tls, fingerprint, token = identity(tmp)
     assert identity(tmp)[1:] == (fingerprint, token)
@@ -286,9 +402,14 @@ async def check(tmp):
             w.close()
             await w.wait_closed()
         await ip_pair(port, client, bridge)
+        await terminal_session(port, client, bridge)
         await compact_sync(port, client, bridge)
         await handover(tmp, bridge, tls, client, port, srv)
     await bridge.codex.close()
+    # Run protocol fixtures on a separate listener after the real app server has exited.
+    test = Bridge(home, token, lambda _: None)
+    async with await asyncio.start_server(test.accept, "127.0.0.1", 0, ssl=tls) as listener:
+        await questions(listener.sockets[0].getsockname()[1], client, test)
     print("OK: TLS, pairing, local CLI, thread list, message history and invalid ID rejection")
 
 
@@ -296,4 +417,4 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:
         documents(Path(d))
         attachments(Path(d))
-        asyncio.run(asyncio.wait_for(check(Path(d)),20))
+        asyncio.run(asyncio.wait_for(check(Path(d)),30))

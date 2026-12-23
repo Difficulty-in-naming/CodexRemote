@@ -22,3 +22,7 @@ build/
 deps/
 xcuserdata/
 *.xcodeproj/project.xcworkspace/
+.wrangler/
+.dev.vars*
+relay.json
+node_modules/

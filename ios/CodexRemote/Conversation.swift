@@ -123,8 +123,14 @@ struct Conversation: View {
                             Text("已排队").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if remote.chat.running && remote.chat["mine"] as? Bool == true {
-                            Button("立即发送") { remote.queueAction(item.rowID,now:true) }
+                        if remote.chat.running {
+                            if remote.chat["mine"] as? Bool == true || remote.chat["canSteer"] as? Bool == true {
+                                Button("立即发送") { remote.queueAction(item.rowID,now:true) }
+                            } else {
+                                Button("如何立即发送") {
+                                    remote.error = "这轮任务没有联动，消息会在本轮结束后发送。下次请从手机发起任务，或在电脑端连接程序中点「联动打开 Codex」再开始任务。"
+                                }
+                            }
                         }
                         Button("撤回") { remote.queueAction(item.rowID,now:false) }
                     }.font(.callout).padding(.horizontal)
@@ -322,6 +328,7 @@ struct MarkdownText: View {
     @Published var error = ""
     @Published var progress = 0.0
     private var connection: NWConnection?
+    private var relay: RelayPipe?
     private var target: URL?
     private var file: FileHandle?
     private var remaining = 0
@@ -330,9 +337,26 @@ struct MarkdownText: View {
 
     func start(_ remote: Remote, key: String, preview: Bool) {
         guard let pair = remote.pair, !remote.current.isEmpty, connection == nil, player == nil, image == nil else { return }
-        let peer = pair.connection()
-        connection = peer
+        guard relay == nil else { return }
         let payload: Packet = ["token":pair.token, "op":"media","key":key,"preview":preview,"id":remote.current]
+        if remote.wire.relayed {
+            let tunnel = RelayPipe()
+            relay = tunnel
+            armTimeout()
+            tunnel.start(pair.routes, ready: { [weak self, weak tunnel] port in
+                guard let self, let tunnel, self.relay === tunnel else { return }
+                self.load(pair.connection("127.0.0.1", port: port), payload: payload, key: key)
+            }, failed: { [weak self, weak tunnel] in
+                guard let self, let tunnel, self.relay === tunnel else { return }
+                self.fail()
+            })
+        } else {
+            load(pair.connection(remote.wire.direct ?? pair.host), payload: payload, key: key)
+        }
+    }
+
+    private func load(_ peer: NWConnection, payload: Packet, key: String) {
+        connection = peer
         let video = key.hasPrefix("#video-")
         error = ""
         progress = 0
@@ -411,6 +435,8 @@ struct MarkdownText: View {
             try file?.close()
             file = nil
             timeout?.cancel()
+            relay?.stop()
+            relay = nil
             connection?.cancel()
             connection = nil
             if video {
@@ -426,6 +452,8 @@ struct MarkdownText: View {
     private func fail(_ message: String = "读取失败，点按重试") { stop(); error = message }
     func stop() {
         timeout?.cancel()
+        relay?.stop()
+        relay = nil
         connection?.cancel()
         connection = nil
         player?.pause()

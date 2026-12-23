@@ -21,22 +21,19 @@ final class IpPairing {
     private volatile SSLSocket socket;
     private volatile boolean cancelled, confirmed;
 
-    private final boolean mesh;
-
-    IpPairing(NativeUi ui,boolean mesh) {
+    IpPairing(NativeUi ui) {
         this.ui=ui;
-        this.mesh=mesh;
-        address=ui.edit(mesh?"电脑的 Mesh IPv4 地址":"电脑的局域网或 VPN 地址");
+        address=ui.edit("电脑的局域网或 VPN 地址");
         address.setKeyListener(DigitsKeyListener.getInstance("0123456789."));
         number=ui.title("",24);
         number.setGravity(Gravity.CENTER);
         number.setVisibility(android.view.View.GONE);
-        note=ui.text(mesh?"两端用 Cloudflare One 加入同一 Zero Trust 组织。请在电脑上点「CF 连接」，核对 Mesh 地址。":
+        note=ui.text(
                 "输入电脑连接窗口中的 IPv4 地址。",14,MUTED);
     }
 
     void show() {
-        dialog=ui.new Sheet(mesh?"CF 连接":"输入 IP 连接","取消",.90f);
+        dialog=ui.new Sheet("输入 IP 连接","取消",.90f);
         dialog.body.addView(address,FILL,FIT);
         ui.put(dialog.body,number,10);
         ui.put(dialog.body,note,12);
@@ -56,16 +53,16 @@ final class IpPairing {
         if (ui.pairing==this) ui.pairing=null;
     }
 
+    static boolean valid(String ip) {
+        return android.util.Patterns.IP_ADDRESS.matcher(ip).matches() &&
+                ip.matches("(10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01])|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\\..+") &&
+                !ip.matches(".*\\.0[0-9].*");
+    }
+
     private void start() {
         String ip=address.getText().toString();
-        if (!android.util.Patterns.IP_ADDRESS.matcher(ip).matches() ||
-                !ip.matches("(10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01])|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\\..+") ||
-                ip.matches(".*\\.0[0-9].*")) {
+        if (!valid(ip)) {
             note.setText("请输入有效的局域网或私人 VPN IPv4 地址。");
-            return;
-        }
-        if (mesh && !ip.matches("100\\.(9[6-9]|10[0-9]|11[01])\\..+")) {
-            note.setText("请使用 Cloudflare Mesh 默认地址 100.96–100.111 开头的 IP。自定义地址请用「输入 IP 连接」。");
             return;
         }
         ui.keyboard(address,false);
@@ -85,9 +82,8 @@ final class IpPairing {
     }
 
     private void request(String ip) {
-        String error=mesh?"无法连接。请检查 Cloudflare One 登录、分流路由及电脑 TCP 47653 入站权限。":
-                "连接失败，请检查 IP、网络和电脑端版本。";
-        try (SSLSocket s=Link.tls(ip,47653,null,false)) {
+        String error="连接失败，请检查 IP、网络和电脑端版本。";
+        try (SSLSocket s=Link.tls(ui.a,ip,47653,null,false)) {
             socket=s;
             if (cancelled) return;
             MessageDigest sha=MessageDigest.getInstance("SHA-256");

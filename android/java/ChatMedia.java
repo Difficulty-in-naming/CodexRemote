@@ -1,6 +1,8 @@
 package studio.minigames.codexremote;
 
 import android.app.Dialog;
+import android.content.Intent;
+import android.net.Uri;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.os.Build;
@@ -23,6 +25,7 @@ final class ChatMedia {
         protected int sizeOf(String key,Bitmap value) { return value.getByteCount(); }
     };
     private Dialog viewer;
+    private Transfer download;
     private final Runnable checkVisibility=()->{
         for (Thumb thumb:attached) thumb.check();
     };
@@ -66,7 +69,12 @@ final class ChatMedia {
         if (viewer!=null) viewer.dismiss();
         for (Thumb thumb:attached) thumb.cancel();
     }
-    void clear() { pause(); cache.evictAll(); }
+    void clear() {
+        pause();
+        if (download!=null) download.cancel();
+        download=null;
+        cache.evictAll();
+    }
     void destroy() { clear(); workers.shutdownNow(); }
 
     private final class Thumb extends FrameLayout {
@@ -141,6 +149,7 @@ final class ChatMedia {
         volatile SSLSocket socket;
         volatile boolean cancelled;
         File temp;
+        String filename;
         Transfer(String key,boolean preview) {
             this.key=key;
             this.preview=preview;
@@ -150,13 +159,16 @@ final class ChatMedia {
         void progress(int percent) {}
         void cancel() {
             cancelled=true;
-            SSLSocket s=socket;
-            if (s!=null) try { s.close(); } catch (IOException ignored) {}
+            Link.close(socket);
             if (temp!=null) temp.delete();
         }
         void deliver(Drawable drawable,String error) {
             ui.post(()->{
-                if (cancelled || !id.equals(ui.current) || !ui.a.foreground) { cancel(); return; }
+                if (cancelled || !id.equals(ui.current) || !ui.a.foreground) {
+                    if (download==this) download=null;
+                    cancel();
+                    return;
+                }
                 complete(temp,drawable,error);
             });
         }
@@ -181,8 +193,13 @@ final class ChatMedia {
                 long size=header.getLong("size");
                 String ext=header.getString("ext");
                 boolean video=key.startsWith("#video-");
-                if (!ext.matches(video?"mp4|m4v|mov|webm|mkv":"jpeg|png|webp|bmp|gif") ||
-                        size<=0 || size>(video?1024L:64L)*1024*1024) throw new IOException();
+                boolean attachment=key.startsWith("#file-");
+                if (attachment) {
+                    filename=new File(header.getString("name")).getName();
+                    if (!ext.matches("apk|pdf|zip|docx|xlsx|pptx|csv") ||
+                            !filename.toLowerCase(Locale.ROOT).endsWith("."+ext)) throw new IOException();
+                } else if (!ext.matches(video?"mp4|m4v|mov|webm|mkv":"jpeg|png|webp|bmp|gif")) throw new IOException();
+                if (size<=0 || size>(video?1024L:attachment?128L:64L)*1024*1024) throw new IOException();
                 temp=File.createTempFile("chat-media-","."+ext,ui.a.getCacheDir());
                 try (FileOutputStream out=new FileOutputStream(temp)) {
                     byte[] buf=new byte[65536];
@@ -201,7 +218,7 @@ final class ChatMedia {
                     }
                 }
                 if (cancelled) return;
-                deliver(video?null:decode(temp,preview),"");
+                deliver(video || attachment?null:decode(temp,preview),"");
             } catch (Exception e) {
                 if (!cancelled) deliver(null,"读取失败，请检查连接和文件格式");
             } finally {
@@ -209,6 +226,43 @@ final class ChatMedia {
                 if (temp!=null && (cancelled || preview)) temp.delete();
             }
         }
+    }
+
+    void saveFile(String key) {
+        if (download!=null) { ui.toast("正在读取文件…"); return; }
+        ui.toast("正在从电脑读取文件…");
+        download=new Transfer(key,false) {
+            void complete(File file,Drawable drawable,String error) {
+                if (!error.isEmpty()) { ui.toast(error); finishSave(null); return; }
+                Intent save=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,filename);
+                try { ui.a.startActivityForResult(save,9); }
+                catch (android.content.ActivityNotFoundException e) {
+                    ui.toast("没有可用的文件管理器");
+                    finishSave(null);
+                }
+            }
+        };
+        workers.execute(download);
+    }
+
+    void finishSave(Uri target) {
+        Transfer task=download;
+        download=null;
+        if (task==null) return;
+        if (target==null || !"content".equals(target.getScheme())) { task.cancel(); return; }
+        workers.execute(()->{
+            try (InputStream in=new FileInputStream(task.temp);
+                 OutputStream out=ui.a.getContentResolver().openOutputStream(target,"wt")) {
+                if (out==null) throw new IOException();
+                byte[] buffer=new byte[65536];
+                for (int n;(n=in.read(buffer))!=-1;) out.write(buffer,0,n);
+            } catch (IOException | SecurityException e) {
+                ui.post(()->ui.toast("保存失败，请检查剩余空间和写入权限"));
+                return;
+            } finally { task.temp.delete(); }
+            ui.post(()->ui.toast("已保存 "+task.filename));
+        });
     }
 
     private Drawable decode(File file,boolean preview) throws IOException {
@@ -262,6 +316,7 @@ final class ChatMedia {
                 if (!video) {
                     photo.setContentDescription(label);
                     photo.setImageDrawable(drawable);
+                    photo.transform(1,0,0);
                     if (drawable instanceof Animatable) ((Animatable)drawable).start();
                     return;
                 }
@@ -290,38 +345,61 @@ final class ChatMedia {
     private final class Zoom extends ImageView {
         final ScaleGestureDetector pinch;
         final GestureDetector gesture;
+        final Matrix matrix=new Matrix();
+        float scale=1, offsetX, offsetY, lastX, lastY;
+
         Zoom() {
             super(ui.a);
-            setScaleType(ScaleType.FIT_CENTER);
+            // Keep touch coordinates in screen pixels. Only the drawable moves.
+            setScaleType(ScaleType.MATRIX);
             pinch=new ScaleGestureDetector(ui.a,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
                 public boolean onScale(ScaleGestureDetector d) {
-                    zoom(getScaleX()*d.getScaleFactor());
+                    transform(scale*d.getScaleFactor(),offsetX,offsetY);
                     return true;
                 }
             });
+            pinch.setQuickScaleEnabled(false);
             gesture=new GestureDetector(ui.a,new GestureDetector.SimpleOnGestureListener(){
                 public boolean onDown(MotionEvent e) { return true; }
-                public boolean onDoubleTap(MotionEvent e) { zoom(getScaleX()>1?1:2.5f); return true; }
-                public boolean onScroll(MotionEvent e1,MotionEvent e2,float dx,float dy) {
-                    if (!pinch.isInProgress()) pan(getTranslationX()-dx,getTranslationY()-dy);
+                public boolean onDoubleTap(MotionEvent e) {
+                    transform(scale>1?1:2.5f,0,0);
                     return true;
                 }
             });
         }
-        void zoom(float value) {
-            float scale=Math.min(5,Math.max(1,value));
-            setScaleX(scale);
-            setScaleY(scale);
-            pan(getTranslationX(),getTranslationY());
+
+        protected void onSizeChanged(int w,int h,int oldW,int oldH) {
+            super.onSizeChanged(w,h,oldW,oldH);
+            transform(scale,offsetX,offsetY);
         }
-        void pan(float x,float y) {
-            float maxX=getWidth()*(getScaleX()-1)/2, maxY=getHeight()*(getScaleY()-1)/2;
-            setTranslationX(Math.max(-maxX,Math.min(maxX,x)));
-            setTranslationY(Math.max(-maxY,Math.min(maxY,y)));
+
+        void transform(float value,float x,float y) {
+            Drawable image=getDrawable();
+            if (image==null || getWidth()==0 || getHeight()==0) return;
+            float w=image.getIntrinsicWidth(), h=image.getIntrinsicHeight();
+            scale=Math.min(5,Math.max(1,value));
+            float fit=Math.min(getWidth()/w,getHeight()/h)*scale;
+            float left=(getWidth()-w*fit)/2, top=(getHeight()-h*fit)/2;
+            offsetX=left<0?Math.max(left,Math.min(-left,x)):0;
+            offsetY=top<0?Math.max(top,Math.min(-top,y)):0;
+            matrix.setScale(fit,fit);
+            matrix.postTranslate(left+offsetX,top+offsetY);
+            setImageMatrix(matrix);
         }
+
         public boolean onTouchEvent(MotionEvent e) {
             pinch.onTouchEvent(e);
             gesture.onTouchEvent(e);
+            int action=e.getActionMasked();
+            // After a pinch, continue from the finger that stayed on the screen.
+            int index=action==MotionEvent.ACTION_POINTER_UP && e.getActionIndex()==0?1:0;
+            float x=e.getX(index), y=e.getY(index);
+            if (scale>1 && e.getPointerCount()==1 &&
+                    (action==MotionEvent.ACTION_MOVE || action==MotionEvent.ACTION_UP)) {
+                transform(scale,offsetX+x-lastX,offsetY+y-lastY);
+            }
+            lastX=x;
+            lastY=y;
             return true;
         }
     }

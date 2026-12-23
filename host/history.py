@@ -12,7 +12,8 @@ DOCUMENT = re.compile(r"(?<!!)(\[[^\]\n]{1,256}\]\()<?([^()\r\n<>]{1,1024}\.(?:m
 
 def document_links(text, ordinal, media=False):
     # Offsets refer to the original message, even when it mixes documents, photos and videos.
-    edits = [(m.start(), m.end(), f"{m[1]}#doc-{ordinal}-{m.start()})") for m in DOCUMENT.finditer(text)]
+    edits = [(m.start(), m.end(), f"{m[1]}#doc-{ordinal}-{m.start()})") for m in DOCUMENT.finditer(text)
+             if not re.match(r"^(?:https?:|//|data:)", m[2], re.I)]
     if media:
         edits.extend(media_links(text, ordinal))
     for start, end, replacement in sorted(edits, reverse=True):

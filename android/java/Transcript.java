@@ -9,7 +9,7 @@ import static studio.minigames.codexremote.Views.*;
 final class Transcript {
     private final NativeUi ui;
     final ScrollView scroll;
-    private final LinearLayout content;
+    private final LinearLayout content, outgoing;
     final ImageView bottom;
     private final TextView older;
     private final TreeMap<Long,JSONObject> turns=new TreeMap<>();
@@ -28,6 +28,7 @@ final class Transcript {
         markdown=new Markup(ui);
         scroll=new ScrollView(ui.a);
         content=ui.column();
+        outgoing=ui.column();
         ui.pad(content,16,6);
         scroll.addView(content);
         bottom=ui.tool(R.drawable.ic_up,"回到最新消息",this::end);
@@ -59,6 +60,8 @@ final class Transcript {
         expanded.clear();
         content.removeAllViews();
         content.addView(older);
+        outgoing.removeAllViews();
+        content.addView(outgoing);
         older.setVisibility(View.GONE);
         bottom.setVisibility(View.GONE);
         following=true;
@@ -150,6 +153,7 @@ final class Transcript {
         articles.clear();
         content.removeAllViews();
         content.addView(older);
+        content.addView(outgoing);
         render();
         if (following) end();
     }
@@ -258,10 +262,22 @@ final class Transcript {
         box.addView(row,FILL,FIT);
     }
 
-    private void ring(LinearLayout box) {
+    void outgoing(String text,TextView withdraw) {
+        outgoing.removeAllViews();
+        if (text.isEmpty()) return;
+        bubble(outgoing,text);
+        LinearLayout row=ring(outgoing);
+        if (withdraw!=null) row.addView(withdraw);
+        if (following) end();
+    }
+
+    private LinearLayout ring(LinearLayout box) {
         LinearLayout row=ui.row();
         row.addView(ui.new Ring(),ui.dp(16),ui.dp(16));
+        ui.space(row,7);
+        ui.flex(row,ui.text("正在思考",Math.max(12,ui.font-1),MUTED));
         ui.put(box,row,8);
+        return row;
     }
 
     private LinearLayout fold(LinearLayout box,String key,String label,boolean busy) {

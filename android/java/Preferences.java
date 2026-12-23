@@ -14,19 +14,20 @@ final class Preferences {
     private Views.Sheet dialog;
     private LinearLayout prediction;
     private Switch notify,sound;
-    private TextView predict,check,note,online,release;
+    private TextView predict,check,note,online,release,route;
     private Thread checking;
     private boolean viaGitHub;
     private String available="";
     private final Runnable timeout=()->status("请求超时，请重试");
     Preferences(NativeUi ui) { this.ui=ui; a=ui.a; }
 
-    private LinearLayout group() {
+    private LinearLayout group(int index) {
+        LinearLayout page=dialog.pages[index];
         LinearLayout box=ui.column();
         box.setBackground(ui.rounded(SURFACE,16));
         ui.pad(box,16,1);
-        if (dialog.body.getChildCount()>0) ui.space(dialog.body,13);
-        dialog.body.addView(box,FILL,FIT);
+        if (page.getChildCount()>0) ui.space(page,13);
+        page.addView(box,FILL,FIT);
         return box;
     }
 
@@ -66,7 +67,7 @@ final class Preferences {
     }
 
     private void fontSettings() {
-        LinearLayout box=group(), top=line(box,""), controls=line(box,"");
+        LinearLayout box=group(0), top=line(box,""), controls=line(box,"");
         top.addView(ui.text("字号",Math.max(14,ui.font),WHITE));
         TextView points=ui.text("  "+ui.font,14,MUTED);
         ui.flex(top,points);
@@ -117,10 +118,11 @@ final class Preferences {
 
     void show() {
         if (dialog!=null) return;
-        dialog=ui.new Sheet("设置","完成",.90f);
+        boolean paired=a.prefs.contains("code");
+        dialog=ui.new Sheet("设置","完成",.90f,"聊天","通知",paired?"连接与更新":"更新");
         fontSettings();
-        if (a.prefs.contains("code")) {
-            LinearLayout models=group();
+        if (paired) {
+            LinearLayout models=group(0);
             prediction=line(models,"下一步预测");
             predict=ui.text("",Math.max(13,ui.font-1),0xffcccccc);
             predict.setSingleLine();
@@ -130,9 +132,9 @@ final class Preferences {
             ui.space(prediction,5);
             prediction.addView(ui.symbol(R.drawable.ic_chev,16,MUTED));
             ui.click(prediction,this::choose);
-            caption(models,"每轮额外调用一次模型，使用低思考。点灰色箭头填入草稿，不会自动发送。");
+            caption(models,"每轮额外调用一次模型，使用低思考。点灰色箭头只填入草稿，不会发送。");
         }
-        LinearLayout alerts=group();
+        LinearLayout alerts=group(1);
         notify=toggle("完成与授权通知",false);
         sound=toggle("通知提示音",true);
         alerts.addView(notify,FILL,FIT);
@@ -144,27 +146,29 @@ final class Preferences {
         ui.click(system,a::alertSettings);
         note=caption(alerts,"");
 
-        LinearLayout version=group();
+        if (paired) {
+            LinearLayout connections=group(2);
+            route=ui.text("",13,MUTED);
+            line(connections,"连接方式").addView(route);
+            ui.divider(connections,0);
+            connections.addView(ui.button("输入 IP 连接",ui::pairByIp),FILL,FIT);
+        }
+        LinearLayout version=group(2);
         line(version,"当前版本").addView(ui.text(a.version()+(Update.preview(a)?" · 测试版":" · 正式版"),14,0xffb7b7bc));
-        ui.divider(version,0);
-        LinearLayout updates=line(version,"");
         online=ui.button("从 GitHub 检查更新",()->start(true));
         check=ui.button("从电脑检查更新",()->start(false));
         for (TextView button:new TextView[]{check,online}) {
-            button.setTextSize(14);
-            ui.pad(button,0,4);
-            ui.flex(updates,button);
+            ui.divider(version,0);
+            button.setMinHeight(ui.dp(48));
+            version.addView(button,FILL,FIT);
         }
         release=caption(version,"");
-        if (a.prefs.contains("code")) {
-            LinearLayout connections=line(group(),"");
-            ui.flex(connections,ui.button("输入 IP 连接",()->ui.pairByIp(false)));
-            ui.flex(connections,ui.button("CF 连接",()->ui.pairByIp(true)));
-        }
         dialog.show();
         dialog.setOnDismissListener(d->{
             dialog=null;
             prediction=null;
+            predict=check=note=online=release=route=null;
+            notify=sound=null;
             available="";
             ui.removeCallbacks(timeout);
             a.cancelDownload();
@@ -176,6 +180,7 @@ final class Preferences {
     }
     void refresh() {
         if (dialog==null) return;
+        if (route!=null) route.setText(Link.instance==null?"未连接":Link.instance.routeStatus());
         notify.setChecked(a.alerts.enabled());
         sound.setChecked(a.alerts.sound() && !a.alerts.muted());
         sound.setEnabled(a.alerts.enabled());
@@ -277,7 +282,7 @@ final class Preferences {
         check.setText("从电脑检查更新");
         release.setText(message);
         if (!message.isEmpty()) release.post(()->{
-            if (dialog!=null) release.requestRectangleOnScreen(new android.graphics.Rect(0,0,release.getWidth(),release.getHeight()));
+            if (dialog!=null && release.isShown()) release.requestRectangleOnScreen(new android.graphics.Rect(0,0,release.getWidth(),release.getHeight()));
         });
     }
     void close() { if (dialog!=null) dialog.dismiss(); }

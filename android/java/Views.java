@@ -197,10 +197,10 @@ class Views extends LinearLayout {
 
     // One bottom-anchored, inset-aware window for settings, menus and documents.
     final class Sheet extends Dialog {
-        final LinearLayout body=column();
-        final ScrollView scroll=new ScrollView(a);
+        final LinearLayout body;
+        final LinearLayout[] pages;
 
-        Sheet(String heading,String close,float fraction) {
+        Sheet(String heading,String close,float fraction,String... tabs) {
             super(a,R.style.Sheet);
             setTitle(heading);
             setCanceledOnTouchOutside(true);
@@ -259,12 +259,55 @@ class Views extends LinearLayout {
                     return true;
                 }
             });
-            body.setPadding(dp(16),0,dp(16),dp(16));
-            scroll.addView(body,FILL,FIT);
-            scroll.setVerticalScrollBarEnabled(false);
-            panel.addView(scroll,FILL,FIT);
+            pages=new LinearLayout[Math.max(1,tabs.length)];
+            for (int i=0;i<pages.length;i++) pages[i]=column();
+            body=pages[0];
+            if (tabs.length==0) panel.addView(scroller(body),FILL,FIT);
+            else addTabs(panel,tabs);
             setContentView(panel);
             window.setLayout(Math.min(dp(560),getResources().getDisplayMetrics().widthPixels),FIT);
+        }
+
+        private ScrollView scroller(LinearLayout content) {
+            ScrollView scroll=new ScrollView(a);
+            content.setPadding(dp(16),0,dp(16),dp(16));
+            scroll.addView(content,FILL,FIT);
+            scroll.setVerticalScrollBarEnabled(pages.length>1);
+            return scroll;
+        }
+
+        private void addTabs(LinearLayout panel,String[] labels) {
+            LinearLayout tabs=row();
+            tabs.setBackground(rounded(0xff29292c,14));
+            pad(tabs,3,3);
+            LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(FILL,FIT);
+            layout.setMargins(dp(16),dp(4),dp(16),dp(14));
+            panel.addView(tabs,layout);
+            // Measure the tallest page once per layout; each page keeps its own scroll position.
+            ViewAnimator pager=new ViewAnimator(a);
+            pager.setMeasureAllChildren(true);
+            for (int i=0;i<labels.length;i++) {
+                int index=i;
+                TextView tab=button(labels[i],()->{
+                    int old=pager.getDisplayedChild();
+                    if (old==index) return;
+                    selectTab((TextView)tabs.getChildAt(old),false);
+                    selectTab((TextView)tabs.getChildAt(index),true);
+                    pager.setDisplayedChild(index);
+                });
+                tab.setTextSize(Math.min(16,Math.max(14,font)));
+                pad(tab,3,5);
+                selectTab(tab,i==0);
+                tabs.addView(tab,new LinearLayout.LayoutParams(0,FIT,labels[i].length()>3?1.55f:1f));
+                pager.addView(scroller(pages[i]),FILL,FIT);
+            }
+            panel.addView(pager,FILL,FIT);
+        }
+
+        private void selectTab(TextView tab,boolean selected) {
+            tab.setSelected(selected);
+            tab.setTextColor(selected?WHITE:MUTED);
+            tab.setBackground(selected?rounded(0xff434347,11):null);
         }
 
         void item(String label,String detail,int icon,boolean selected,Runnable action) {

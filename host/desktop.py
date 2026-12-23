@@ -20,16 +20,32 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 import qrcode
+import relay
+from websockets.exceptions import WebSocketException
 if os.name == "nt":
     import win32crypt
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from server import Bridge, VERSION
+from server import Bridge, VERSION, linked_session
 
 PORT = 47653
-MESH_GUIDE = "https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-mesh/guides/connect-client-devices/"
-MESH_DEFAULT = ipaddress.ip_network("100.96.0.0/12")
+
+
+def desktop_app():
+    if sys.platform == "darwin":
+        for folder in (Path("/Applications"), Path.home() / "Applications"):
+            app = folder / "Codex.app/Contents/MacOS"
+            for name in ("Codex", "ChatGPT"):
+                if (app / name).is_file():
+                    return app / name
+    elif os.name == "nt":
+        # Use the package's own App Execution Alias, not the protected WindowsApps executable.
+        folder = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps/OpenAI.Codex_2p2nqsd0c76g0"
+        for name in ("chatgpt-desktop.exe", "codex-desktop.exe"):
+            if (folder / name).is_file():
+                return folder / name
+    raise ValueError("未找到 Codex 桌面应用。")
 
 
 def identity(directory):
@@ -121,27 +137,31 @@ class Window:
         self.extra.set(saved if saved in ips and saved != self.ip.get() else "关闭")
         self.extra.pack(side="left")
         self.extra.bind("<<ComboboxSelected>>", lambda _: self.listen_extra())
-        self.mesh = ttk.Button(extra, text="CF 连接", command=self.cloudflare)
-        self.mesh.pack(side="left", padx=6)
+        self.relay_task = None
+        self.relay_status = label("云中继未配置", 9, "#bbbbbb")
         self.secondary = None
         self.request = None
         self.qr = tk.Label(root, bd=0, bg="white")
         self.qr.pack()
         self.status = label("准备连接…", 11, "#86d9ae")
         label("配对码可控制本机 Codex，请勿分享", 10, "#bbbbbb")
+        self.terminal_status = label("手机终端已关闭", 10, "#bbbbbb")
+        self.link_button = ttk.Button(root, text="联动打开 Codex", state="disabled", command=self.open_desktop)
+        self.link_button.pack(pady=(6,0))
         buttons = tk.Frame(root, bg="#141414")
         buttons.pack(pady=(10,20))
         self.copy_button = ttk.Button(buttons, text="复制配对码", command=self.copy)
         self.reset_button = ttk.Button(buttons, text="撤销配对", command=self.reset)
         self.update_button = ttk.Button(buttons, text="检查更新", command=self.check_update)
-        for button in (self.copy_button, self.reset_button, self.update_button):
+        self.terminal_button = ttk.Button(buttons, text="授权终端", state="disabled", command=self.toggle_terminal)
+        for button in (self.copy_button, self.reset_button, self.terminal_button, self.update_button):
             button.pack(side="left", padx=6)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.worker = threading.Thread(target=self.serve, daemon=True)
+        self.worker.start()
         if "--handover" in sys.argv:
             self.ip.configure(state="disabled")
             self.extra.configure(state="disabled")
-            self.mesh.configure(state="disabled")
             self.copy_button.configure(state="disabled")
             self.reset_button.configure(state="disabled")
             self.qr.configure(text="新版接管中 · 旧任务结束后请关闭旧窗口", bg="#141414", fg="#bbbbbb")
@@ -150,27 +170,48 @@ class Window:
             self.run()
         self.poll()
 
-    def cloudflare(self):
-        ips = addresses()
-        self.ip.configure(values=ips)
-        self.extra.configure(values=["关闭", *ips])
-        candidates = [ip for ip in ips if ipaddress.ip_address(ip) in MESH_DEFAULT]
-        if len(candidates) != 1:
-            reason = "未检测到默认 Mesh 地址。" if not candidates else "检测到多个候选地址，请在「同时监听」中手动选择。"
-            if messagebox.askyesno("CF 连接", reason + "\n请让两端的 Cloudflare One 加入同一 Zero Trust 组织。"
-                                   "\n使用自定义地址时请手动选择。\n打开 Cloudflare 配置指南？", parent=self.root):
-                webbrowser.open(MESH_GUIDE)
+    def open_desktop(self):
+        if not messagebox.askokcancel("联动打开 Codex",
+                "联动后，手机可向电脑正在执行的任务立即发送排队消息。\n\n"
+                "请先等现有任务完成并完全退出 Codex，再点确定。联动期间请保持连接程序打开。",
+                parent=self.root):
             return
-        ip = candidates[0]
-        if ip in (self.ip.get(), self.extra.get()):
-            messagebox.showinfo("CF 连接", f"请在 Cloudflare One 核对本机 Mesh 地址 {ip}，再在手机上点「CF 连接」输入该地址。", parent=self.root)
-            return
-        old = self.extra.get()
-        warning = "" if old == "关闭" else f"\n这会停止监听 {old}，使用该地址的手机将断开。"
-        if messagebox.askyesno("CF 连接", f"确认 {ip} 是本机的 Cloudflare Mesh 地址后，启用该地址？"
-                               + warning + "\n主地址不变。", parent=self.root, default="no"):
-            self.extra.set(ip)
-            self.listen_extra()
+        self.link_button.configure(state="disabled", text="正在打开 Codex…")
+        asyncio.run_coroutine_threadsafe(self.link(), self.loop)
+
+    async def link(self):
+        try:
+            app = desktop_app()
+
+            def launch(url):
+                subprocess.Popen([app], env=dict(os.environ, CODEX_APP_SERVER_WS_URL=url))
+
+            await linked_session(self.bridge.codex, launch, lambda text: self.messages.put(("link", text)))
+        except TimeoutError:
+            self.messages.put("未能联动。请完全退出 Codex 后再打开。")
+        except (ValueError, OSError, subprocess.SubprocessError, WebSocketException):
+            self.messages.put("无法联动，请检查 Codex 桌面应用和 CLI。")
+        finally:
+            self.messages.put(("link", None))
+
+    async def start_relay(self, ip):
+        if self.relay_task:
+            self.relay_task.cancel()
+            await asyncio.gather(self.relay_task, return_exceptions=True)
+            self.relay_task = None
+        self.bridge.routes = {"direct": [ip]}
+        def status(text):
+            self.messages.put(("relay", text))
+        try:
+            config = relay.configuration(self.store)
+            if not config:
+                status("云中继未配置")
+                return
+            link = relay.Relay(self.bridge, self.ctx, config, status)
+            self.bridge.routes = dict(self.bridge.routes, url=link.url, ticket=link.visitor)
+            self.relay_task = asyncio.create_task(link.run())
+        except Exception:
+            status("云中继配置不可用，请重新部署")
 
     def ask_pair(self, ip, code, decision):
         if decision.done():
@@ -204,6 +245,17 @@ class Window:
         deny.focus_set()
         ttk.Button(buttons, text="一致，同意配对", command=lambda: decide(True)).pack(side="left", padx=6)
         prompt.bell()
+
+    def toggle_terminal(self):
+        terminal = self.bridge.terminal
+        if self.terminal_button.cget("text") != "授权终端":
+            self.loop.call_soon_threadsafe(terminal.revoke)
+            return
+        if messagebox.askyesno(
+                "授权手机终端", "输入一次性授权码的手机将可以用当前电脑账户直接运行命令，包括 SSH。"
+                "\n此权限独立于聊天审批，直到关闭终端权限或退出连接程序。\n\n要生成授权码吗？",
+                parent=self.root, default="no"):
+            self.loop.call_soon_threadsafe(terminal.issue)
 
     def check_update(self):
         self.update_button.configure(text="检查中…", state="disabled")
@@ -260,12 +312,9 @@ class Window:
     async def stop_extra(self):
         if self.secondary:
             self.secondary.close()
+            self.secondary.close_clients()
             await self.secondary.wait_closed()
             self.secondary = None
-            for w in list(self.bridge.connected):
-                address = w.get_extra_info("sockname")
-                if address and address[0] == self.secondary_ip:
-                    w.close()
 
     async def bind_extra(self, ip):
         try:
@@ -277,6 +326,9 @@ class Window:
             self.messages.put(("extra", None))
         except OSError as err:
             self.messages.put(("extra", str(err)[:90]))
+        finally:
+            main = self.listener.sockets[0].getsockname()[0]
+            self.bridge.routes = dict(self.bridge.routes, direct=[main, ip] if self.secondary else [main])
 
     def show_code(self):
         ip = self.ip.get()
@@ -295,14 +347,17 @@ class Window:
             if self.bridge is None:
                 self.bridge = Bridge(self.home, self.token, self.messages.put)
                 self.listener = None
-            if self.listener:
-                await self.stop_extra()
-                self.listener.close()
-                for w in list(self.bridge.connected):
-                    w.close()
-                await self.listener.wait_closed()
+            if self.bridge.token != self.token:
+                self.bridge.terminal.revoke()
             self.bridge.token = self.token
             self.bridge.pin = self.pin
+            if self.listener:
+                self.listener.close()
+                self.listener.close_clients()
+                for w in list(self.bridge.connected):
+                    w.close()
+                await self.stop_extra()
+                await self.listener.wait_closed()
             if handover:
                 pairing = self.store / "pairing.bin"
                 stamp = pairing.stat().st_mtime_ns
@@ -311,7 +366,9 @@ class Window:
                 while True:
                     await asyncio.sleep(2)
                     if not pairing.exists() or pairing.stat().st_mtime_ns != stamp:
+                        self.bridge.terminal.revoke()
                         self.listener.close()
+                        self.listener.close_clients()
                         for w in list(self.bridge.connected):
                             w.close()
                         raise ValueError("旧窗口已撤销配对，请重启新版连接程序。")
@@ -327,6 +384,7 @@ class Window:
                     break
             else:
                 self.listener = await self.listen(ip, PORT)
+            await self.start_relay(ip)
             self.address_file.write_text(ip)
             self.messages.put(None)
             if not self.bridge.connected:
@@ -338,7 +396,23 @@ class Window:
         while not self.messages.empty():
             message = self.messages.get()
             if isinstance(message, tuple):
-                if message[0] == "update":
+                if message[0] == "terminal":
+                    value = message[1]
+                    if value == "enabled":
+                        self.terminal_status.configure(text="已授权一台手机运行命令", fg="#ffd083")
+                        self.terminal_button.configure(text="关闭终端")
+                    elif value:
+                        self.terminal_status.configure(text=f"终端授权码  {value[:4]} {value[4:]}  ·  2 分钟内有效", fg="#ffd083")
+                        self.terminal_button.configure(text="取消授权")
+                    else:
+                        self.terminal_status.configure(text="手机终端已关闭", fg="#bbbbbb")
+                        self.terminal_button.configure(text="授权终端")
+                elif message[0] == "relay":
+                    self.relay_status.configure(text=message[1])
+                elif message[0] == "link":
+                    self.link_button.configure(text=message[1] or "联动打开 Codex",
+                                               state="disabled" if message[1] else "normal")
+                elif message[0] == "update":
                     self.show_update(*message[1:])
                 elif message[0] == "pair":
                     self.ask_pair(*message[1:])
@@ -352,9 +426,11 @@ class Window:
                         self.status.configure(text="第二个地址无法监听："+message[1], wraplength=320)
             elif message is None:
                 self.ip.configure(state="readonly")
-                self.mesh.configure(state="normal")
                 self.copy_button.configure(state="normal")
                 self.reset_button.configure(state="normal")
+                self.terminal_button.configure(state="normal")
+                if self.link_button.cget("text") == "联动打开 Codex":
+                    self.link_button.configure(state="normal")
                 self.show_code()
                 if self.extra.get() != "关闭":
                     self.listen_extra()
@@ -364,12 +440,30 @@ class Window:
                 self.status.configure(text=message, wraplength=320)
         self.root.after(300, self.poll)
 
+    def serve(self):
+        # Let cancelled terminal tasks reap their child processes before the event loop exits.
+        with asyncio.Runner(loop_factory=lambda: self.loop) as runner:
+            self.loop.run_forever()
+            if self.bridge:
+                self.bridge.terminal.revoke()
+                for server in (self.listener, self.secondary):
+                    if server:
+                        server.close()
+                        server.abort_clients()
+                if self.relay_task:
+                    self.relay_task.cancel()
+                runner.run(self.bridge.codex.close())
+
     def close(self):
+        if self.bridge and self.bridge.codex.desktop:
+            messagebox.showinfo("桌面已联动", "请先等任务完成并退出联动的 Codex，再关闭连接程序。", parent=self.root)
+            return
         if self.bridge and self.bridge.codex.running:
             if not messagebox.askokcancel("关闭连接", "还有手机发起的任务在执行，退出可能中断任务。仍要退出吗？"):
                 return
         self.root.destroy()
         self.loop.call_soon_threadsafe(self.loop.stop)
+        self.worker.join(timeout=3)
 
 
 if __name__ == "__main__":

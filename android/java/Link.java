@@ -3,6 +3,11 @@ package studio.minigames.codexremote;
 import android.app.*;
 import android.content.*;
 import android.os.*;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.LinkProperties;
+import android.net.RouteInfo;
+import android.net.NetworkCapabilities;
 import android.util.Base64;
 import java.io.*;
 import java.net.*;
@@ -31,7 +36,112 @@ public class Link extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable syncTimeout = () -> close(socket);
     private Thread worker;
-    private String code;
+    private volatile String code;
+    private final ExecutorService dialer=Executors.newCachedThreadPool();
+    private volatile JSONObject routes=new JSONObject();
+    private volatile String path="";
+    private volatile long lastSend;
+    private Network network;
+    private SSLSocket preferred;
+    private String proven="";
+    private long lastUpgrade;
+    private int successes;
+    private boolean arrival;
+    private final ConnectivityManager.NetworkCallback changes=new ConnectivityManager.NetworkCallback(){
+        public void onAvailable(Network active) {
+            if (network!=null && !active.equals(network)) {
+                if (relayed(socket) && wifi()) probeSoon(true);
+                else close(socket);
+            }
+            network=active;
+            synchronized (reconnect) { reconnect.notifyAll(); }
+        }
+        public void onLost(Network lost) {
+            if (lost.equals(network)) close(socket);
+        }
+    };
+    private final Runnable checkDirect=this::probe;
+    private final Runnable expireIdle=()->{ if (!foreground() && relayed(socket) && !alerts.enabled()) close(socket); };
+
+    private volatile String directError="-",relayError="-",sessionError="-";
+
+    // Report the failed stage, never addresses, credentials or chat contents.
+    protected void dump(FileDescriptor fd,PrintWriter out,String[] args) {
+        out.println("CodexLink connected="+(socket!=null)+" route="+path+" hasRelay="+routes.has("url")
+                +" direct="+directError+" relay="+relayError+" session="+sessionError);
+    }
+
+    private static String failure(Throwable e) {
+        String reason=e.getClass().getSimpleName();
+        for (int i=0;i<5 && e.getCause()!=null;i++) {
+            e=e.getCause();
+            reason+="/"+e.getClass().getSimpleName();
+        }
+        if (e instanceof android.system.ErrnoException) reason+=":"+((android.system.ErrnoException)e).errno;
+        return reason;
+    }
+
+    String routeStatus() {
+        if (socket==null) return "未连接";
+        return path+(routes.has("url") && !relayed(socket)?" · 已配置中继":"");
+    }
+    private static boolean relayed(Socket s) {
+        InetAddress peer=s==null?null:s.getInetAddress();
+        return peer!=null && peer.isLoopbackAddress();
+    }
+    private boolean wifi() {
+        ConnectivityManager cm=getSystemService(ConnectivityManager.class);
+        NetworkCapabilities caps=cm.getNetworkCapabilities(cm.getActiveNetwork());
+        return caps!=null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+    }
+    private void probeSoon(boolean changed) {
+        handler.removeCallbacks(checkDirect);
+        successes=0;
+        proven="";
+        arrival=changed;
+        if (relayed(socket) && foreground()) {
+            long cooldown=lastUpgrade==0?0:60000-(SystemClock.elapsedRealtime()-lastUpgrade);
+            handler.postDelayed(checkDirect,Math.max(cooldown,changed?300:15000));
+        }
+    }
+
+    private void probe() {
+        SSLSocket current=socket;
+        if (!relayed(current) || !foreground()) return;
+        String[] pair=code.split(":");
+        dialer.execute(()->{
+            for (String addr:addresses(pair)) {
+                try {
+                    SSLSocket test=tls(this,addr,47653,pair[3],true);
+                    handler.post(()->consider(current,test,addr));
+                    return;
+                } catch (Exception unavailable) { /* Try the next paired private address. */ }
+            }
+            handler.post(()->{
+                if (socket==current) probeSoon(false);
+            });
+        });
+    }
+
+    private void consider(SSLSocket current,SSLSocket test,String addr) {
+        if (socket!=current || !foreground() || current.isClosed()) { close(test); return; }
+        successes=addr.equals(proven)?successes+1:1;
+        proven=addr;
+        handler.removeCallbacks(checkDirect);
+        long now=SystemClock.elapsedRealtime();
+        if (successes>=(arrival?2:3) && now-lastSend>2500) {
+            synchronized (reconnect) {
+                if (socket==current) {
+                    lastUpgrade=now;
+                    preferred=test;
+                    close(current);
+                    return;
+                }
+            }
+        }
+        close(test);
+        handler.postDelayed(checkDirect,arrival?3000:5000);
+    }
 
     public IBinder onBind(Intent i) { return null; }
 
@@ -43,6 +153,7 @@ public class Link extends Service {
         prefs = getSharedPreferences(PREF, 0);
         instance = this;
         startForeground(1, ongoing());
+        getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(changes,handler);
     }
 
     public int onStartCommand(Intent i, int flags, int startId) {
@@ -54,6 +165,8 @@ public class Link extends Service {
         if (!next.equals(code)) {
             shutdown();
             code = next;
+            try { routes=new JSONObject(prefs.getString("routes:"+next.split(":")[3],"{}")); }
+            catch (JSONException invalid) { routes=new JSONObject(); }
             catalog = null;
             worker = new Thread(() -> run(next), "CodexLink");
             worker.start();
@@ -64,6 +177,9 @@ public class Link extends Service {
     private void shutdown() {
         handler.removeCallbacks(syncTimeout);
         if (worker != null) worker.interrupt();
+        synchronized (reconnect) { close(preferred); preferred=null; }
+        path="";
+        lastUpgrade=0;
         close(socket);
         socket = null;
     }
@@ -71,6 +187,10 @@ public class Link extends Service {
     public void onDestroy() {
         instance = null;
         shutdown();
+        getSystemService(ConnectivityManager.class).unregisterNetworkCallback(changes);
+        handler.removeCallbacks(checkDirect);
+        handler.removeCallbacks(expireIdle);
+        dialer.shutdownNow();
         sender.shutdownNow();
         event("{\"type\":\"offline\",\"message\":\"连接已暂停\"}");
         super.onDestroy();
@@ -87,6 +207,8 @@ public class Link extends Service {
     }
 
     void attach() {
+        handler.removeCallbacks(expireIdle);
+        probeSoon(false);
         synchronized (reconnect) { reconnect.notifyAll(); }
         if (socket != null && compact) {
             // A sleeping Wi-Fi/VPN connection can be stale well before the read timeout.
@@ -180,8 +302,38 @@ public class Link extends Service {
         if (ui != null && ui.foreground) ui.event(msg);
     }
 
+    // A VPN may also advertise TRANSPORT_WIFI. Only select a real, directly attached Wi-Fi subnet.
+    private static Socket directSocket(Context context,InetAddress peer) throws IOException {
+        ConnectivityManager cm=context.getSystemService(ConnectivityManager.class);
+        NetworkCapabilities active=cm.getNetworkCapabilities(cm.getActiveNetwork());
+        if (active!=null && active.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && peer.isSiteLocalAddress()) {
+            for (Network network:cm.getAllNetworks()) {
+                NetworkCapabilities caps=cm.getNetworkCapabilities(network);
+                if (caps==null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
+                LinkProperties links=cm.getLinkProperties(network);
+                if (links==null) continue;
+                for (RouteInfo route:links.getRoutes()) {
+                    if (!route.isDefaultRoute() && !route.hasGateway() && route.matches(peer))
+                        return network.getSocketFactory().createSocket();
+                }
+            }
+        }
+        return new Socket();
+    }
+
     // The first IP request has no credentials. It must verify the peer on both screens before saving a pin.
-    static SSLSocket tls(String ip,int port,String pin,boolean handover) throws Exception {
+    static SSLSocket tls(Context context,String ip,int port,String pin,boolean handover) throws Exception {
+        InetSocketAddress target=new InetSocketAddress(ip,port);
+        if (target.isUnresolved()) throw new UnknownHostException();
+        Socket raw=directSocket(context,target.getAddress());
+        try {
+            raw.connect(target,handover?1200:5000);
+            return secure(raw,pin,handover);
+        } catch (Exception ex) { close(raw); throw ex; }
+    }
+
+    static SSLSocket secure(Socket raw,String pin,boolean quick) throws Exception {
         byte[] expected = pin==null?null:Base64.decode(pin, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
         X509TrustManager trust = new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
@@ -200,46 +352,119 @@ public class Link extends Service {
         };
         SSLContext tls = SSLContext.getInstance("TLS");
         tls.init(null,new TrustManager[]{trust},null);
-        SSLSocket s = (SSLSocket)tls.getSocketFactory().createSocket();
+        SSLSocket s=(SSLSocket)tls.getSocketFactory().createSocket(raw,raw.getInetAddress().getHostAddress(),raw.getPort(),true);
         try {
-            s.connect(new InetSocketAddress(ip,port), handover ? 900 : 5000);
-            s.setSoTimeout(handover ? 3000 : 20000);
+            s.setSoTimeout(quick ? 3000 : 20000);
             s.startHandshake();
             return s;
         } catch (Exception ex) { close(s); throw ex; }
     }
 
-    private SSLSocket connect(String[] parts, boolean handover, JSONObject media) throws Exception {
-        SSLSocket s=tls(parts[1],handover ? 47654 : Integer.parseInt(parts[2]),parts[3],handover);
+    private java.util.Set<String> addresses(String[] parts) {
+        java.util.Set<String> ips=new java.util.LinkedHashSet<>();
+        ips.add(parts[1]);
+        JSONArray learned=routes.optJSONArray("direct");
+        for (int i=0;learned!=null && i<learned.length() && i<2;i++) {
+            String ip=learned.optString(i);
+            if (IpPairing.valid(ip)) ips.add(ip);
+        }
+        return ips;
+    }
+
+    private SSLSocket fastest(String[] pair) throws Exception {
+        synchronized (reconnect) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            if (preferred!=null) {
+                SSLSocket s=preferred;
+                preferred=null;
+                s.setSoTimeout(20000);
+                return s;
+            }
+        }
+        JSONObject route=routes;
+        java.util.Set<String> ips=addresses(pair);
+        boolean cloud=route.has("url");
+        if (!cloud && ips.size()==1) {
+            try { return tls(this,pair[1],47653,pair[3],false); }
+            catch (Exception e) { directError=failure(e); throw e; }
+        }
+        CompletableFuture<SSLSocket> winner=new CompletableFuture<>();
+        CountDownLatch failed=new CountDownLatch(ips.size());
+        for (String ip:ips) dialer.execute(()->{
+            try {
+                SSLSocket s=tls(this,ip,47653,pair[3],false);
+                if (!winner.complete(s)) close(s);
+            } catch (Exception e) {
+                directError=failure(e);
+                failed.countDown();
+                if (failed.getCount()==0 && !cloud) winner.completeExceptionally(e);
+            }
+        });
+        if (cloud) {
+            boolean preferDirect=wifi();
+            dialer.execute(()->{
+                try {
+                    if (preferDirect) failed.await(2500,TimeUnit.MILLISECONDS);
+                    if (winner.isDone()) return;
+                    SSLSocket s=Relay.open(route,pair[3]);
+                    if (!winner.complete(s)) close(s);
+                } catch (Exception unavailable) {
+                    relayError=failure(unavailable);
+                    try { failed.await(6,TimeUnit.SECONDS); }
+                    catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+                    winner.completeExceptionally(unavailable);
+                }
+            });
+        }
+        try { return winner.get(19,TimeUnit.SECONDS); }
+        finally { winner.cancel(false); }
+    }
+
+    private SSLSocket connect(String[] parts, boolean handover, JSONObject request) throws Exception {
+        SSLSocket s;
+        SSLSocket current=socket;
+        if (handover) s=tls(this,parts[1],47654,parts[3],true);
+        else if (request==null || current==null || current.getPort()==47654) s=fastest(parts);
+        else if (relayed(current)) s=Relay.open(routes,parts[3]);
+        else s=tls(this,current.getInetAddress().getHostAddress(),47653,parts[3],false);
         try {
-            if (media != null) {
+            if (request != null) {
                 s.setSoTimeout(30000);
-                media.put("token",parts[4]);
-                write(s,media.toString());
+                request.put("token",parts[4]);
+                write(s,request.toString());
                 return s;
             }
             boolean release = getPackageName().equals("studio.minigames.codexremote");
             long since = foreground() ? 0 : prefs.getLong("sync", Long.MAX_VALUE);
             write(s, "{\"token\":"+JSONObject.quote(parts[4])+",\"release\":"+release+
-                     ",\"compact\":true,\"media\":true,\"since\":"+since+"}");
+                     ",\"compact\":true,\"media\":true,\"questions\":true,\"routes\":true,\"since\":"+since+"}");
             return s;
         } catch (Exception ex) { close(s); throw ex; }
     }
 
     SSLSocket media(String id, String key, boolean preview) throws Exception {
+        return auxiliary(Views.obj("op","media","id",id,"key",key,"preview",preview));
+    }
+
+    SSLSocket auxiliary(JSONObject request) throws Exception {
         SSLSocket session = socket;
         if (session==null || !foreground()) throw new IOException("已离线");
-        JSONObject request = Views.obj("op","media","id",id,"key",key,"preview",preview);
         String[] pair = code.split(":");
         if (session.getPort()==47654) {
             try { return connect(pair,true,request); }
-            catch (ConnectException refused) { /* The new host reclaimed its normal listener. */ }
+            catch (ConnectException | SocketTimeoutException unavailable) { /* The new host reclaimed its normal listener. */ }
         }
         return connect(pair,false,request);
     }
 
     static void close(Socket s) {
-        if (s != null) try { s.close(); } catch (IOException ignored) {}
+        if (s==null || s.isClosed()) return;
+        // Closing TLS can send close_notify, which Android forbids on the UI thread.
+        if (Looper.myLooper()==Looper.getMainLooper()) {
+            new Thread(()->close(s),"CloseLink").start();
+            return;
+        }
+        try { s.close(); } catch (IOException ignored) {}
     }
 
     static void write(Socket s, String text) throws IOException {
@@ -247,11 +472,15 @@ public class Link extends Service {
     }
 
     void pauseDetails() {
+        handler.removeCallbacks(checkDirect);
+        handler.removeCallbacks(expireIdle);
+        if (relayed(socket)) handler.postDelayed(expireIdle,30000);
         handler.removeCallbacks(syncTimeout);
         if (socket != null) request("{\"op\":\"open\",\"id\":\"\",\"suspend\":true}");
     }
 
     void request(String json) {
+        lastSend=SystemClock.elapsedRealtime();
         SSLSocket dest = socket;
         sender.execute(() -> {
             try {
@@ -264,12 +493,17 @@ public class Link extends Service {
         });
     }
 
+    private static final class PairRejected extends IOException {}
+
     private void run(String pair) {
         int retry = 1;
         String[] parts=pair.split(":");
         while (!Thread.currentThread().isInterrupted()) {
             SSLSocket s = null;
             try {
+                synchronized (reconnect) {
+                    while (!foreground() && !alerts.enabled() && routes.has("url")) reconnect.wait();
+                }
                 s = connect(parts,false,null);
                 BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
                 String first = in.readLine();
@@ -277,9 +511,9 @@ public class Link extends Service {
                 if (Thread.currentThread().isInterrupted()) return;
                 JSONObject initial = new JSONObject(first);
                 if (!"list".equals(initial.optString("type")) && !"ready".equals(initial.optString("type")))
-                    throw new SSLHandshakeException("Pairing rejected");
+                    throw new PairRejected();
                 // Only a paired legacy host needs the temporary upgrade listener.
-                if (!initial.optBoolean("media")) {
+                if (!initial.optBoolean("routes") && !relayed(s)) {
                     SSLSocket upgrade = null;
                     try {
                         upgrade = connect(parts,true,null);
@@ -287,8 +521,8 @@ public class Link extends Service {
                         String hello = next.readLine();
                         if (hello != null) {
                             JSONObject catalog = new JSONObject(hello);
-                            if (("ready".equals(catalog.optString("type")) && (catalog.optBoolean("media")
-                                    || !initial.optBoolean("compact"))) || ("list".equals(catalog.optString("type"))
+                            if (("ready".equals(catalog.optString("type")) && (catalog.optBoolean("routes") || !initial.optBoolean("questions") && catalog.optBoolean("questions")
+                                    || !initial.optBoolean("media") && catalog.optBoolean("media") || !initial.optBoolean("compact"))) || ("list".equals(catalog.optString("type"))
                                     && ((!initial.optBoolean("predictions") && catalog.optBoolean("predictions"))
                                     || (!initial.optBoolean("modelPicker") && catalog.optBoolean("modelPicker"))))) {
                                 close(s);
@@ -307,8 +541,14 @@ public class Link extends Service {
                 compact = "ready".equals(initial.optString("type"));
                 s.setSoTimeout(compact ? 375000 : 100000);
                 socket = s;
+                directError=relayError=sessionError="-";
                 retry = 1;
-                state("已连接电脑");
+                path=relayed(s)?"Cloudflare 中继":s.getInetAddress().getHostAddress().equals(parts[1])?"直连":"备用地址直连";
+                state("已连接电脑 · "+path);
+                handler.post(()->{
+                    probeSoon(false);
+                    if (relayed(socket) && !foreground()) handler.postDelayed(expireIdle,30000);
+                });
                 if (compact) {
                     if (foreground()) event("{\"type\":\"ready\"}");
                 } else update(initial);
@@ -318,7 +558,14 @@ public class Link extends Service {
                     String type = msg.optString("type");
                     Main ui = screen;
                     if ("list".equals(type) || "rows".equals(type) || "completed".equals(type)) update(msg);
+                    else if ("routes".equals(type)) {
+                        if (socket!=s || !pair.equals(code)) return;
+                        routes=msg;
+                        prefs.edit().putString("routes:"+parts[3],msg.toString()).apply();
+                        if (ui!=null && ui.foreground) ui.event(msg);
+                    }
                     else if ("approval".equals(type)) approval(msg);
+                    else if ("questionNotice".equals(type)) notifyChat(msg,"有问题待回答");
                     else if ("update".equals(type) && msg.has("apk")) {
                         if (ui != null) ui.receivedApk(msg.optString("version"),msg.optString("apk"));
                     }
@@ -326,21 +573,26 @@ public class Link extends Service {
                             "sent".equals(type) || "withdrawn".equals(type) || "steered".equals(type)
                             || "document".equals(type) || "prediction".equals(type) || "error".equals(type))) ui.event(msg);
                 }
-            } catch (SSLHandshakeException e) {
+            } catch (PairRejected e) {
+                sessionError=failure(e);
                 if (!Thread.currentThread().isInterrupted()) state("配对码已失效，请重新扫码");
                 return;
             } catch (Exception e) {
                 if (Thread.currentThread().isInterrupted()) return;
+                sessionError=failure(e);
             } finally {
-                if (socket == s) {
-                    socket = null;
-                    handler.removeCallbacks(syncTimeout);
+                synchronized (reconnect) {
+                    if (socket == s) {
+                        socket = null;
+                        handler.removeCallbacks(syncTimeout);
+                    }
                 }
                 close(s);
             }
             if (Thread.currentThread().isInterrupted()) return;
-            state("电脑未连接，正在重试…");
             synchronized (reconnect) {
+                if (preferred!=null) continue;
+                state(routes.has("url")?"电脑未连接，正在重试…":"尚未同步中继，请先与电脑连接同一 Wi-Fi");
                 int delay = Math.min(foreground() ? 24 : 300, retry);
                 try { reconnect.wait(delay * 1000L); } catch (InterruptedException ex) { return; }
                 retry = delay * 2;

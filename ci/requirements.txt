@@ -3,3 +3,4 @@ qrcode==8.2
 pyinstaller==6.22.3
 pywin32==312; sys_platform == "win32"
 pillow==12.2.0
+websockets==13.1

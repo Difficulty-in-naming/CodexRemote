@@ -14,14 +14,18 @@ apk = root.parent/"build"/f"CodexRemote-{version}-preview.apk"
 with ZipFile(apk) as z:
     assert not any(p.endswith((".html", ".js", ".css")) for p in z.namelist())
     dex = b"".join(z.read(p) for p in z.namelist() if p.endswith(".dex"))
-    assert b"Landroid/webkit/" not in dex
-    for screen in ["NativeUi", "Composer", "Transcript", "Markup", "Preferences", "Views$Sheet"]:
+    assert all(label.encode() in dex for label in ("最近", "按项目", "加载更多", "立即发送", "canSteer", "sendNow"))
+    assert "正在思考".encode() in dex and "电脑端已排队".encode() not in dex
+    assert b"Landroid/webkit/WebView;" in dex
+    for screen in ["NativeUi", "Composer", "Transcript", "Markup", "Preferences", "Views$Sheet", "QuestionCard", "WebPage", "Relay", "Terminal"]:
         assert ("L"+package.replace(".", "/")+"/"+screen+";").encode() in dex
     for resource in ("res/anim/sheet_in.xml", "res/anim/sheet_out.xml", "res/drawable/ic_folder.xml",
-                     "res/drawable/ic_fill.xml", "assets/commonmark.txt"):
+                     "res/drawable/ic_fill.xml", "res/drawable/ic_term.xml", "assets/commonmark.txt"):
         assert resource in z.namelist(), resource
     assert b"Landroid/widget/SeekBar;" in dex and b"Landroid/widget/Switch;" in dex
-print("Native APK:", version, "no web runtime or HTML/JS assets")
+    assert b"Landroid/widget/ViewAnimator;" in dex
+    assert all(label.encode() in dex for label in ("聊天", "通知", "连接与更新", "从电脑检查更新", "从 GitHub 检查更新"))
+print("Native APK:", version, "native chat, separate link viewer, no bundled HTML/JS assets")
 
 if len(sys.argv) == 2:
     def shell(*args):
@@ -34,5 +38,5 @@ if len(sys.argv) == 2:
     assert app+"/"+package+".Main" in top
     for name in [package+".NativeUi", package+".Composer", "android.widget.EditText", "android.widget.ScrollView"]:
         assert re.search(re.escape(name)+r"\{\w+ V", top), name+" is not visible; open a chat in the preview app"
-    assert "com.android.webview:sandboxed" not in shell("dumpsys","activity","services",app)
-    print("Foreground native conversation and input visible; no WebView renderer")
+    assert "android.webkit.WebView{" not in top and package+".WebPage{" not in top
+    print("Foreground native conversation and input visible; no embedded webpage in the chat")

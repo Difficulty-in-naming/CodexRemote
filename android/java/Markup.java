@@ -1,10 +1,11 @@
 package studio.minigames.codexremote;
 
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.text.*;
 import android.text.method.LinkMovementMethod;
 import android.text.style.*;
-import android.view.View;
+import android.view.*;
 import android.widget.*;
 import org.commonmark.node.*;
 import org.commonmark.parser.Parser;
@@ -26,7 +27,9 @@ final class Markup {
         Views.lineHeight(v,1.60f);
         v.setTextIsSelectable(true);
         v.setMovementMethod(LinkMovementMethod.getInstance());
-        v.setLinkTextColor(0xff77c5ff);
+        if (body instanceof Spanned && ((Spanned)body).getSpans(0,body.length(),WebLink.class).length>0)
+            v.setOnTouchListener(new LinkTouch(v));
+        v.setLinkTextColor(0xff36acff);
         return v;
     }
 
@@ -123,6 +126,92 @@ final class Markup {
         return scroll;
     }
 
+    private abstract static class BlueLink extends ClickableSpan {
+        public void updateDrawState(TextPaint paint) {
+            paint.setColor(0xff36acff);
+            paint.setUnderlineText(false);
+        }
+    }
+
+    private final class WebLink extends BlueLink {
+        final Uri url;
+        WebLink(Uri url) { this.url=url; }
+        public void onClick(View v) { ui.browse(url); }
+    }
+
+    // Intercept only web spans. Leave ordinary text selection and parent scrolling intact.
+    private final class LinkTouch implements View.OnTouchListener {
+        TextView text;
+        final int slop;
+        float x,y;
+        WebLink pressed;
+        boolean tracking;
+        final Runnable hold=()->{
+            if (pressed==null || !text.isShown()) return;
+            Uri url=pressed.url;
+            pressed=null;
+            text.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            WebPage.menu(ui,url,null);
+        };
+
+        LinkTouch(TextView view) {
+            text=view;
+            slop=ViewConfiguration.get(ui.a).getScaledTouchSlop();
+        }
+
+        public boolean onTouch(View v,MotionEvent event) {
+            int action=event.getActionMasked();
+            if (action==MotionEvent.ACTION_DOWN) {
+                x=event.getX();
+                y=event.getY();
+                Layout layout=text.getLayout();
+                if (layout==null) return false;
+                int offset=text.getOffsetForPosition(x,y);
+                int row=layout.getLineForOffset(offset);
+                float pos=x-text.getTotalPaddingLeft()+text.getScrollX();
+                if (pos<layout.getLineLeft(row) || pos>layout.getLineRight(row)) return false;
+                WebLink[] hits=((Spanned)text.getText()).getSpans(offset,offset,WebLink.class);
+                if (hits.length==0) return false;
+                pressed=hits[0];
+                tracking=true;
+                v.postDelayed(hold,ViewConfiguration.getLongPressTimeout());
+            }
+            if (!tracking) return false;
+            if (action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL ||
+                    action==MotionEvent.ACTION_POINTER_DOWN || Math.abs(event.getX()-x)>slop || Math.abs(event.getY()-y)>slop) {
+                v.removeCallbacks(hold);
+                if (action==MotionEvent.ACTION_UP && pressed!=null) pressed.onClick(v);
+                pressed=null;
+                tracking=action!=MotionEvent.ACTION_UP && action!=MotionEvent.ACTION_CANCEL;
+            }
+            return true;
+        }
+    }
+
+    private void link(SpannableStringBuilder b,int start,String key) {
+        final int icon;
+        final BlueLink span;
+        if (key.matches("#doc-\\d{1,18}-\\d{1,9}")) {
+            icon=R.drawable.ic_file;
+            span=new BlueLink(){ public void onClick(View v) { ui.document(key); } };
+        } else if (key.matches("#file-\\d{1,18}-\\d{1,9}")) {
+            icon=R.drawable.ic_file;
+            span=new BlueLink(){ public void onClick(View v) { ui.media.saveFile(key); } };
+        } else {
+            Uri url=WebPage.address(key);
+            if (url==null) return;
+            String host=url.getHost();
+            icon="github.com".equalsIgnoreCase(host) || "www.github.com".equalsIgnoreCase(host)
+                    ? R.drawable.ic_github : R.drawable.ic_link;
+            span=new WebLink(url);
+        }
+        int blue=0xff36acff;
+        b.insert(start,"\ufffc\u00a0");
+        b.setSpan(new ImageSpan(ui.glyph(icon,ui.font,blue),ImageSpan.ALIGN_BASELINE),
+                start,start+1,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        b.setSpan(span,start,b.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
+
     private void visit(Node n,SpannableStringBuilder b,boolean links) {
         int start=b.length();
         if (n instanceof Text) b.append(((Text)n).getLiteral());
@@ -149,12 +238,8 @@ final class Markup {
         }
         if (n instanceof BlockQuote) style=new QuoteSpan(0xff666666);
         if (n instanceof ListItem) style=new LeadingMarginSpan.Standard(ui.dp(4),ui.dp(23));
-        if (n instanceof org.commonmark.node.Link && links) {
-            String key=((org.commonmark.node.Link)n).getDestination();
-            if (key.matches("#doc-\\d{1,18}-\\d{1,9}")) style=new ClickableSpan(){
-                public void onClick(View v) { ui.document(key); }
-            };
-        }
+        if (n instanceof org.commonmark.node.Link && links)
+            link(b,start,((org.commonmark.node.Link)n).getDestination());
         if (style!=null) b.setSpan(style,start,b.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
     }
 }

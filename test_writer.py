@@ -1,4 +1,4 @@
-"""Two real app servers, an isolated signed-out Codex home, no access to personal chats."""
+"""Real app servers in an isolated, signed-out Codex home, with no access to personal chats."""
 import asyncio
 import json
 import os
@@ -6,9 +6,11 @@ import socket
 import sys
 import tempfile
 from pathlib import Path
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosedError
 
 sys.path.insert(0, str(Path(__file__).parent / "host"))
-from server import Bridge, Codex, line
+from server import Bridge, Codex, line, linked_session
 from models import auto_rules, choose, LEVELS
 
 
@@ -22,6 +24,50 @@ async def wait_unloaded(client, tid):
     async with asyncio.timeout(8):
         while tid in (await client.call("thread/loaded/list"))["data"]:
             await asyncio.sleep(.1)
+
+
+async def linked_turn(bridge, tid, request):
+    address = asyncio.get_running_loop().create_future()
+    status = []
+    session = asyncio.create_task(linked_session(bridge.codex, address.set_result, status.append))
+    url = await address
+    async with connect(url.rsplit("/", 1)[0] + "/wrong") as stranger:
+        try:
+            await stranger.recv()
+        except ConnectionClosedError as exc:
+            assert exc.rcvd.code == 1008
+    assert bridge.codex.desktop is None
+    async with connect(url) as ws:
+        async def call(method, **params):
+            await ws.send(json.dumps(dict(method=method, id=1, params=params)))
+            while True:
+                packet = json.loads(await ws.recv())
+                if "id" in packet:
+                    assert packet["id"] == 1 and "error" not in packet, packet
+                    return packet["result"]
+
+        await call("initialize", clientInfo=dict(name="desktop_test", version="1"),
+                   capabilities=dict(experimentalApi=True))
+        assert status == ["桌面已联动"]
+        await ws.send('{"method":"initialized"}')
+        await call("thread/resume", threadId=tid, excludeTurns=True)
+        turn = (await call("turn/start", threadId=tid, input=[dict(type="text", text="desktop")]))["turn"]["id"]
+        while tid not in bridge.codex.desktop.running:
+            await asyncio.sleep(.02)
+        bridge.last = 0
+        row = bridge.refresh()[tid]
+        assert row["canSteer"] and not row["mine"] and row["turn"] == turn
+        first = (await request("send", "later"))["queuedId"]
+        key = (await request("send", "send this now"))["queuedId"]
+        assert (await request("sendNow", key=key, turn="stale"))["type"] == "error"
+        assert (await request("sendNow", key=key, turn=turn)) == dict(type="steered", id=tid, key=key)
+        assert (await request("sendNow", key=key, turn=turn))["type"] == "error"
+        assert bridge.db.queued(tid) == [dict(id=first, text="later")]
+        assert bridge.codex.desktop.running[tid] == turn
+        assert (await request("withdraw", key=first))["type"] == "withdrawn"
+        await call("turn/interrupt", threadId=tid, turnId=turn)
+    await session
+    assert bridge.codex.desktop is None
 
 
 async def check(home):
@@ -125,8 +171,9 @@ async def check(home):
         assert (await request("send", "during mobile turn"))["queuedId"]
         await check_turn(bridge.codex, "during mobile turn")
         await wait_unloaded(bridge.codex, tid)
+        await linked_turn(bridge, tid, request)
         await owner.call("thread/resume", threadId=tid, excludeTurns=True)
-        print("OK: desktop queue, withdraw, mobile queue, steer selected item once, stale turn, writer released")
+        print("OK: desktop and mobile queues, linked desktop steer, withdraw, duplicate and stale turn, writer released")
     finally:
         phone.close()
         await session

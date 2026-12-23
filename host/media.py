@@ -13,10 +13,11 @@ from PIL import Image, ImageOps
 
 IMAGE_EXT = "png|jpe?g|webp|gif|bmp"
 VIDEO_EXT = "mp4|mov|m4v|webm|mkv"
+FILE_EXT = "apk|pdf|zip|docx|xlsx|pptx|csv"
 MEDIA = re.compile(
     r"!?\[([^\]\n]{0,512})\]\(<?((?:[^()<>\r\n]|\([^()<>\r\n]*\)){1,2048}\.("
-    + IMAGE_EXT + "|" + VIDEO_EXT + r"))>?\)", re.I)
-KEY = re.compile(r"#(image|video)-(\d{1,18})-(\d{1,9}|g|u\d{1,5})")
+    + IMAGE_EXT + "|" + VIDEO_EXT + "|" + FILE_EXT + r"))>?\)", re.I)
+KEY = re.compile(r"#(image|video|file)-(\d{1,18})-(\d{1,9}|g|u\d{1,5})")
 IMAGE_LIMIT = 64 * 1024 * 1024
 VIDEO_LIMIT = 1024 * 1024 * 1024
 
@@ -47,12 +48,17 @@ def safe_path(root, raw):
 
 
 def kind(match):
+    if re.fullmatch(FILE_EXT, match[3], re.I):
+        return "file"
     return "video" if re.fullmatch(VIDEO_EXT, match[3], re.I) else "image"
 
 
 def media_links(text, ordinal):
     for m in MEDIA.finditer(text):
         if re.match(r"^(?:https?:|//|data:)", m[2], re.I):
+            continue
+        if kind(m) == "file":
+            yield m.start(), m.end(), f"[{m[1] or '下载文件'}](#file-{ordinal}-{m.start()})"
             continue
         label = m[1] or ("视频" if kind(m) == "video" else "图片")
         yield m.start(), m.end(), f"\n\n![{label}](#{kind(m)}-{ordinal}-{m.start()})\n\n"
@@ -98,6 +104,7 @@ def resolve(home, tid, cwd, key, item):
 def prepare(home, tid, cwd, key, item, preview):
     source = resolve(home, tid, cwd, key, item)
     video = key.startswith("#video-")
+    download = key.startswith("#file-")
     if isinstance(source, Path):
         if not source.is_file():
             raise ValueError("文件已移动或删除，请在电脑上确认。")
@@ -107,6 +114,10 @@ def prepare(home, tid, cwd, key, item, preview):
     try:
         length = stream.seek(0, io.SEEK_END)
         stream.seek(0)
+        if download:
+            if preview or not 0 < length <= 128*1024*1024 or not re.fullmatch(FILE_EXT, source.suffix[1:], re.I):
+                raise ValueError("文件为空、超过 128 MB 或类型不支持。")
+            return stream, length, source.suffix[1:].lower()
         if not 0 < length <= (VIDEO_LIMIT if video else IMAGE_LIMIT):
             raise ValueError("视频为空或超过 1 GB。" if video else "图片为空或超过 64 MB。")
         if video:
@@ -150,6 +161,8 @@ async def serve(db, request, writer):
         stream, size, ext = await asyncio.to_thread(prepare, db.home, tid, cwd[0], key,
                                                    json.loads(record[0]), request.get("preview") is True)
         header = dict(type="media", size=size, ext=ext)
+        if key.startswith("#file-"):
+            header["name"] = Path(stream.name).name
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         message = str(exc) if type(exc) is ValueError else "无法读取媒体，请检查电脑上的文件。"
         writer.write((json.dumps(dict(type="error", message=message))+"\n").encode())

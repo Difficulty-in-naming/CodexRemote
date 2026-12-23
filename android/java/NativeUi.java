@@ -12,11 +12,27 @@ final class NativeUi extends Views {
     final LinearLayout home, chat, offline, searchBar, codeForm;
     final FrameLayout pair;
     final ImageView create, more;
-    final TextView connection, heading, group, pageTitle;
+    final TextView connection, heading, group, pageTitle, recentTab, projectTab;
+    private static final int PAGE_SIZE=20;
+    private boolean recent=true;
+    private int recentLimit=PAGE_SIZE;
+    // A desktop-owned chat can still report the previous turn after accepting a send.
+    private static final class Start {
+        final long at=System.currentTimeMillis();
+        final String previousTurn;
+        String queuedId="";
+        Start(JSONObject row) { previousTurn=str(row,"turn"); }
+    }
+    private final Map<String,Start> localStarts=new HashMap<>();
+    private boolean returnToTop;
     final View other;
     final Transcript transcript;
     final ChatMedia media;
+    WebPage browser;
+    Terminal terminal;
     final Composer composer;
+    final QuestionCard questions;
+    private JSONObject waiting=new JSONObject();
     final Preferences settings;
     IpPairing pairing;
     final ListView list;
@@ -63,8 +79,7 @@ final class NativeUi extends Views {
         click(scan,a::scan);
         center.addView(scan,Math.min(dp(340),getResources().getDisplayMetrics().widthPixels-dp(48)),dp(50));
         LinearLayout options=row();
-        options.addView(button("输入 IP 连接",()->pairByIp(false)));
-        options.addView(button("CF 连接",()->pairByIp(true)));
+        options.addView(button("输入 IP 连接",this::pairByIp));
         center.addView(options);
         codeForm=row();
         EditText code=edit("电脑上复制的配对码");
@@ -102,8 +117,9 @@ final class NativeUi extends Views {
         pageTitle.setLetterSpacing(-.025f);
         flex(bar,pageTitle);
         query=edit("搜索聊天或项目");
-        watch(query,s->adapter.refresh());
+        watch(query,s->resetList());
         bar.addView(tool(R.drawable.ic_glass,"搜索聊天",this::search));
+        bar.addView(tool(R.drawable.ic_term,"远程终端",this::terminal));
         create=tool(R.drawable.ic_edit,"新建聊天",this::projects);
         bar.addView(create);
         bar.addView(tool(R.drawable.ic_gear,"设置",settings::show));
@@ -115,6 +131,17 @@ final class NativeUi extends Views {
         searchBar.addView(button("取消",this::search));
         searchBar.setVisibility(GONE);
         home.addView(searchBar,FILL,FIT);
+        LinearLayout tabs=row();
+        tabs.setBackground(rounded(0xff1d1d1f,14));
+        pad(tabs,3,3);
+        recentTab=button("最近",()->showRecent(true));
+        projectTab=button("按项目",()->showRecent(false));
+        flex(tabs,recentTab);
+        flex(tabs,projectTab);
+        LinearLayout.LayoutParams tabLayout=new LinearLayout.LayoutParams(FILL,FIT);
+        tabLayout.setMargins(dp(15),0,dp(15),dp(8));
+        home.addView(tabs,tabLayout);
+        styleTabs();
         list=new ListView(a);
         list.setSelector(new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x22ffffff),null,rounded(WHITE,15)));
@@ -152,6 +179,7 @@ final class NativeUi extends Views {
         space(title,3);
         title.addView(group);
         flex(top,title);
+        top.addView(tool(R.drawable.ic_term,"远程终端",this::terminal));
         top.addView(tool(R.drawable.ic_gear,"设置",settings::show));
         more=tool(R.drawable.ic_more,"会话操作",()->actions(current));
         top.addView(more);
@@ -165,6 +193,10 @@ final class NativeUi extends Views {
         jump.setMargins(0,0,dp(16),dp(4));
         history.addView(transcript.bottom,jump);
         flex(chat,history);
+        questions=new QuestionCard(this);
+        LinearLayout.LayoutParams card=new LinearLayout.LayoutParams(FILL,FIT);
+        card.setMargins(dp(15),dp(4),dp(15),0);
+        chat.addView(questions,card);
         composer=new Composer(this);
         chat.addView(composer,FILL,FIT);
         create.setEnabled(false);
@@ -190,7 +222,30 @@ final class NativeUi extends Views {
         link.request(request.toString());
     }
 
+    private void terminal() {
+        if (!connected) { toast("请先连接电脑"); return; }
+        if (terminal==null) {
+            terminal=new Terminal(this);
+            terminal.show();
+        }
+    }
+
+    void browse(android.net.Uri url) {
+        if (browser!=null) return;
+        if (android.webkit.WebView.getCurrentWebViewPackage()==null) {
+            toast("系统 WebView 不可用，请使用系统浏览器");
+            WebPage.menu(this,url,null);
+            return;
+        }
+        browser=new WebPage(this,url);
+        browser.showPage();
+    }
+
     void activate(String target) {
+        if (browser!=null) {
+            if (!target.isEmpty()) browser.dispose();
+            else browser.web.onResume();
+        }
         if (!a.prefs.contains("code")) { pair.setVisibility(VISIBLE); return; }
         pair.setVisibility(GONE);
         codeForm.setVisibility(GONE);
@@ -205,13 +260,20 @@ final class NativeUi extends Views {
     }
 
     void pause() {
+        if (browser!=null) browser.web.onPause();
         removeCallbacks(adapter.clock);
         media.pause();
         if (pairing!=null) pairing.cancel();
     }
-    void destroy() { pause(); media.destroy(); settings.close(); }
+    void destroy() {
+        if (terminal!=null) terminal.close();
+        if (browser!=null) browser.dispose();
+        pause(); media.destroy(); settings.close();
+    }
 
     boolean back() {
+        if (browser!=null) { browser.back(); return true; }
+        if (questions.expanded()) { questions.expand(false); return true; }
         if (pair.getVisibility()==VISIBLE && codeForm.getVisibility()==VISIBLE) {
             codeForm.setVisibility(GONE);
         } else if (chat.getVisibility()==VISIBLE) home();
@@ -220,9 +282,9 @@ final class NativeUi extends Views {
         return true;
     }
 
-    void pairByIp(boolean mesh) {
+    void pairByIp() {
         settings.close();
-        pairing=new IpPairing(this,mesh);
+        pairing=new IpPairing(this);
         pairing.show();
     }
 
@@ -232,9 +294,16 @@ final class NativeUi extends Views {
     }
 
     void clearSession() {
+        if (terminal!=null) terminal.close();
+        if (browser!=null) browser.dispose();
         media.clear();
         connected=fresh=compact=canPick=canPredict=expandedReady=false;
         rows.clear(); expanded.clear();
+        localStarts.clear();
+        returnToTop=false;
+        recentLimit=PAGE_SIZE;
+        waiting=new JSONObject();
+        questions.display(null);
         pending=project=current="";
         menu=null;
         transcript.clear();
@@ -244,6 +313,29 @@ final class NativeUi extends Views {
         chat.setVisibility(GONE);
         pair.setVisibility(VISIBLE);
         pause();
+    }
+
+    private void styleTabs() {
+        for (TextView tab:new TextView[]{recentTab,projectTab}) {
+            boolean selected=(tab==recentTab)==recent;
+            tab.setSelected(selected);
+            tab.setTextSize(font);
+            tab.setTextColor(selected?WHITE:MUTED);
+            tab.setBackground(selected?rounded(0xff38383b,11):null);
+        }
+    }
+
+    private void showRecent(boolean value) {
+        if (recent==value) return;
+        recent=value;
+        styleTabs();
+        resetList();
+    }
+
+    private void resetList() {
+        recentLimit=PAGE_SIZE;
+        adapter.refresh();
+        list.setSelection(0);
     }
 
     private void search() {
@@ -271,6 +363,8 @@ final class NativeUi extends Views {
     }
 
     private void home() {
+        if (terminal!=null) terminal.close();
+        questions.display(null);
         media.clear();
         keyboard(composer.input,false);
         current=project=pending=documentKey="";
@@ -281,14 +375,18 @@ final class NativeUi extends Views {
         menu=null;
         if (connected) send("open");
         adapter.refresh();
+        if (recent && returnToTop) list.setSelection(0);
+        returnToTop=false;
         adapter.tick();
     }
 
     void open(String id,String key) {
+        if (terminal!=null) terminal.close();
         removeCallbacks(adapter.clock);
         media.clear();
         keyboard(query,false);
         pending=documentKey="";
+        if (!current.equals(id)) questions.display(null);
         current=id;
         project=key;
         fresh=id.isEmpty();
@@ -306,12 +404,43 @@ final class NativeUi extends Views {
         if (fresh) keyboard(composer.input,true);
     }
 
+    void starting(String id) {
+        if (id.isEmpty()) return;
+        localStarts.put(id,new Start(rows.get(id)));
+        if (home.getVisibility()==VISIBLE) {
+            adapter.refresh();
+            if (recent) list.setSelection(0);
+        } else returnToTop=true;
+    }
+
+    void queuedStart(String id,String key) {
+        if (!localStarts.containsKey(id)) starting(id);
+        Start start=localStarts.get(id);
+        if (start!=null) start.queuedId=key;
+    }
+
+    void cancelStart(String id) {
+        if (localStarts.remove(id)==null) return;
+        if (current.equals(id)) returnToTop=false;
+        if (home.getVisibility()==VISIBLE) adapter.refresh();
+    }
+
+    private boolean thinking(JSONObject row) {
+        return running(row) || localStarts.containsKey(str(row,"id"));
+    }
+
+    private long activityTime(JSONObject row) {
+        Start start=localStarts.get(str(row,"id"));
+        long at=row.optLong("at")*1000L;
+        return start==null?at:Math.max(at,start.at);
+    }
+
     JSONObject thread() { return rows.get(current); }
     String draftKey() { return fresh?"new:"+project:current; }
     void header() {
         boolean unread=false;
         for (JSONObject r:rows.values()) {
-            if (!str(r,"id").equals(current) && !running(r) && a.unread(str(r,"id"),str(r,"turn"))) {
+            if (!str(r,"id").equals(current) && !thinking(r) && a.unread(str(r,"id"),str(r,"turn"))) {
                 unread=true;
                 break;
             }
@@ -340,10 +469,18 @@ final class NativeUi extends Views {
             media.refresh();
         }
         JSONArray changes=array(m,"rows"), removed=array(m,"removed");
-        for (int i=0;i<removed.length();i++) rows.remove(removed.optString(i));
+        for (int i=0;i<removed.length();i++) {
+            String id=removed.optString(i);
+            rows.remove(id);
+            localStarts.remove(id);
+        }
         for (int i=0;i<changes.length();i++) {
             JSONObject row=changes.optJSONObject(i);
-            rows.put(str(row,"id"),row);
+            String id=str(row,"id");
+            rows.put(id,row);
+            Start start=localStarts.get(id);
+            if (start!=null && (running(row) ? row.optLong("at")*1000L>start.at
+                    : !start.previousTurn.equals(str(row,"turn")))) localStarts.remove(id);
         }
         if (!expandedReady && !rows.isEmpty()) {
             if (a.prefs.contains("expanded")) expanded.addAll(a.prefs.getStringSet("expanded",Collections.emptySet()));
@@ -386,6 +523,8 @@ final class NativeUi extends Views {
                 return;
             case "offline":
                 connected=false;
+                localStarts.clear();
+                if (home.getVisibility()==VISIBLE) adapter.refresh();
                 media.pause();
                 menu=null;
                 create.setEnabled(false);
@@ -393,6 +532,7 @@ final class NativeUi extends Views {
                     offline.setVisibility(VISIBLE);
                     connection.setText(message);
                 }
+                questions.retry();
                 composer.offline();
                 settings.refresh();
                 settings.localStatus("");
@@ -405,12 +545,23 @@ final class NativeUi extends Views {
                     settings.refresh();
                 }
                 return;
-            case "alerts": settings.refresh(); return;
+            case "questions":
+                waiting=m.optJSONObject("pending");
+                if (home.getVisibility()==VISIBLE) adapter.refresh();
+                if (same) questions.display(m.optJSONObject("prompt"));
+                return;
+            case "routes": case "alerts": settings.refresh(); return;
             case "install": settings.status(message); return;
             case "update": settings.offer(str(m,"version"),false); return;
-            case "sent": case "withdrawn": case "steered": composer.receipt(m); return;
+            case "withdrawn":
+                Start start=localStarts.get(id);
+                if (start!=null && start.queuedId.equals(str(m,"key"))) cancelStart(id);
+                composer.receipt(m);
+                return;
+            case "sent": case "steered": composer.receipt(m); return;
             case "error":
                 if (str(m,"op").endsWith("Update")) settings.localStatus(message);
+                else if ("answer".equals(str(m,"op"))) { questions.retry(); toast(message); }
                 else composer.error(m);
                 transcript.olderBusy(false);
                 return;
@@ -465,10 +616,16 @@ final class NativeUi extends Views {
             entries.clear();
             groups.clear();
             List<JSONObject> sorted=new ArrayList<>(rows.values());
-            sorted.sort((l,r)->Long.compare(r.optLong("at"),l.optLong("at")));
+            sorted.sort((l,r)->Long.compare(activityTime(r),activityTime(l)));
             for (JSONObject row:sorted) {
                 if (!(str(row,"name")+" "+str(row,"group")).toLowerCase(Locale.ROOT).contains(q)) continue;
-                groups.computeIfAbsent(str(row,"project"),k->new ArrayList<>()).add(row);
+                if (recent) {
+                    if (entries.size()==recentLimit) {
+                        entries.add(obj("more",true));
+                        break;
+                    }
+                    entries.add(row);
+                } else groups.computeIfAbsent(str(row,"project"),k->new ArrayList<>()).add(row);
             }
             for (Map.Entry<String,List<JSONObject>> group:groups.entrySet()) {
                 boolean show=!q.isEmpty() || expanded.contains(group.getKey());
@@ -484,6 +641,11 @@ final class NativeUi extends Views {
         public boolean isEnabled(int i) { return !getItem(i).has("empty"); }
         public void open(int i) {
             JSONObject item=getItem(i);
+            if (item.has("more")) {
+                recentLimit+=PAGE_SIZE;
+                refresh();
+                return;
+            }
             if (item.has("id")) { NativeUi.this.open(str(item,"id"),""); return; }
             String k=str(item,"key");
             if (!query.getText().toString().isEmpty()) {
@@ -511,6 +673,12 @@ final class NativeUi extends Views {
         }
         public View getView(int i,View recycled,ViewGroup parent) {
             JSONObject item=getItem(i);
+            if (item.has("more")) {
+                TextView more=text("加载更多",font,BLUE);
+                more.setGravity(Gravity.CENTER);
+                more.setMinHeight(dp(48));
+                return more;
+            }
             if (item.has("empty")) {
                 TextView v=text(str(item,"empty"),font,MUTED);
                 v.setGravity(Gravity.CENTER);
@@ -518,10 +686,10 @@ final class NativeUi extends Views {
                 return v;
             }
             boolean header=item.has("key"), show=item.optBoolean("expanded");
-            boolean last=i+1==getCount() || getItem(i+1).has("key");
+            boolean last=i+1==getCount() || getItem(i+1).has("key") || getItem(i+1).has("more");
             LinearLayout wrap=column(), line=row();
             wrap.setPadding(dp(15),0,dp(15),last?dp(12):0);
-            int top=header?dp(15):0, bot=last?dp(15):0;
+            int top=header || i==0?dp(15):0, bot=last?dp(15):0;
             GradientDrawable bg=rounded(0xff1d1d1f,0);
             bg.setCornerRadii(new float[]{top,top,top,top,bot,bot,bot,bot});
             LinearLayout section=column();
@@ -536,7 +704,7 @@ final class NativeUi extends Views {
                 List<JSONObject> items=groups.get(str(item,"key"));
                 boolean busy=false, blue=false;
                 for (JSONObject r:items) {
-                    busy|=running(r);
+                    busy|=thinking(r);
                     blue|=a.unread(str(r,"id"),str(r,"turn"));
                 }
                 line.addView(symbol(R.drawable.ic_folder,20,WHITE));
@@ -552,17 +720,31 @@ final class NativeUi extends Views {
                 line.addView(arrow);
             } else {
                 FrameLayout slot=new FrameLayout(a);
-                if (running(item)) slot.addView(new Ring(),new FrameLayout.LayoutParams(dp(16),dp(16),Gravity.CENTER));
+                if (waiting.has(str(item,"id"))) {
+                    ImageView ask=symbol(R.drawable.ic_question,19,BLUE);
+                    ask.setContentDescription("有问题待回答");
+                    slot.addView(ask);
+                } else if (thinking(item)) slot.addView(new Ring(),new FrameLayout.LayoutParams(dp(16),dp(16),Gravity.CENTER));
                 else if (a.unread(str(item,"id"),str(item,"turn"))) slot.addView(dot(),new FrameLayout.LayoutParams(dp(9),dp(9),Gravity.CENTER));
                 line.addView(slot,dp(20),dp(20));
                 space(line,11);
                 TextView name=text(str(item,"name"),font,WHITE);
                 name.setSingleLine();
                 name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                flex(line,name);
+                if (recent) {
+                    LinearLayout labels=column();
+                    pad(labels,0,10);
+                    labels.addView(name);
+                    TextView projectName=text(str(item,"group"),Math.max(12,font-2),MUTED);
+                    projectName.setSingleLine();
+                    projectName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    labels.addView(projectName);
+                    flex(line,labels);
+                } else flex(line,name);
                 space(line,8);
-                TextView time=text(when(item.optLong("at")),Math.max(12,font-2),MUTED);
-                time.setTag(item.optLong("at"));
+                long at=activityTime(item)/1000;
+                TextView time=text(when(at),Math.max(12,font-2),MUTED);
+                time.setTag(at);
                 wrap.setTag(time);
                 line.addView(time);
             }
@@ -577,6 +759,7 @@ final class NativeUi extends Views {
         heading.setTextSize(font*1.09f);
         group.setTextSize(Math.max(12,font*.84f));
         query.setTextSize(font);
+        styleTabs();
         a.prefs.edit().putInt("fontSize",font).apply();
         composer.restyle();
         transcript.restyle();

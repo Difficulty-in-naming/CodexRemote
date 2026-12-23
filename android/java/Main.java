@@ -180,6 +180,7 @@ public class Main extends Activity {
     protected void onActivityResult(int req,int result,Intent data) {
         if (req==7 && result==RESULT_OK && data!=null) pair(data.getStringExtra("code"));
         if (req==8) resumeDownload=true;
+        if (req==9) ui.media.finishSave(result==RESULT_OK && data!=null?data.getData():null);
     }
 
     void updateStatus(String message) {

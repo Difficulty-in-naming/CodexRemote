@@ -16,6 +16,15 @@ if (!$HostOnly) {
         Invoke-WebRequest https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar -OutFile "$deps/core.jar"
     }
     $libs=@("$deps/core.jar")
+    foreach ($jar in 'org/java-websocket/Java-WebSocket/1.6.1/Java-WebSocket-1.6.1.jar',
+                     'org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar',
+                     'org/slf4j/slf4j-nop/2.0.16/slf4j-nop-2.0.16.jar') {
+        $file=Join-Path $deps (Split-Path $jar -Leaf)
+        if (!(Test-Path $file)) {
+            Invoke-WebRequest "https://repo.maven.apache.org/maven2/$jar" -OutFile $file
+        }
+        $libs+=$file
+    }
     foreach ($artifact in 'commonmark','commonmark-ext-gfm-tables','commonmark-ext-gfm-strikethrough') {
         $file="$artifact-0.22.0.jar"
         if (!(Test-Path "$deps/$file")) {

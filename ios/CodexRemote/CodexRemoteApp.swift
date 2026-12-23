@@ -136,6 +136,7 @@ struct HomeView: View {
     @EnvironmentObject var remote: Remote
     @State private var query = ""
     @State private var settings = false
+    @State private var terminal = false
     @State private var projects = false
     @State private var expanded = Set<String>()
     @State private var initialized = false
@@ -193,6 +194,7 @@ struct HomeView: View {
                 }
             }
             .toolbar {
+                terminalButton
                 Button("新建聊天",systemImage:"square.and.pencil") { projects = true }.disabled(!remote.connected)
                 Button("设置",systemImage:"gearshape") { settings = true }
             }
@@ -204,6 +206,7 @@ struct HomeView: View {
             }
             .navigationDestination(isPresented:Binding(get:{ remote.inChat },set:{ if !$0 && remote.inChat { remote.open("") } })) {
                 Conversation().toolbar {
+                    terminalButton
                     Button("设置",systemImage:"gearshape") { settings = true }
                     if !remote.current.isEmpty { Menu("会话操作",systemImage:"ellipsis") { CopyActions(id:remote.current) } }
                 }
@@ -216,11 +219,143 @@ struct HomeView: View {
             }
         }
         .sheet(isPresented:$settings) { SettingsView() }
+        .sheet(isPresented:$terminal) {
+            if let pair = remote.pair { TerminalView(pair:pair,thread:remote.current) }
+        }
+        .onChange(of:remote.current) { _, _ in terminal = false }
         .task {
             if UserDefaults.standard.object(forKey:"notify") as? Bool != false {
                 _ = try? await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound])
             }
         }
+    }
+
+    private var terminalButton: some View {
+        Button("远程终端",systemImage:"terminal") { terminal = true }.disabled(!remote.connected)
+    }
+}
+
+private struct TerminalView: View {
+    let pair: Pairing
+    let thread: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var wire = Connection()
+    @State private var state = "connecting"
+    @State private var code = ""
+    @State private var host = ""
+    @State private var cwd = ""
+    @State private var shell = ""
+    @State private var ssh = false
+    @State private var target = ""
+    @State private var command = ""
+    @State private var confirming = false
+    @State private var message = ""
+    @State private var output = ""
+
+    private var destination: String {
+        ssh ? "\(host) → SSH · \(target)" : "\(host) · \(shell)\n\(cwd)"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if state == "locked" {
+                    Section {
+                        SecureField("8 位终端授权码",text:$code).keyboardType(.numberPad)
+                        Button("授权此手机") { connect() }.disabled(code.count != 8)
+                    } footer: { Text("在电脑连接程序点「授权终端」，输入一次性授权码。仅此手机可用，电脑端退出后失效。") }
+                } else if state == "ready" || state == "running" {
+                    Section {
+                        Picker("终端",selection:$ssh) {
+                            Text(shell).tag(false)
+                            Text("SSH").tag(true)
+                        }.pickerStyle(.segmented)
+                        if ssh {
+                            Text("通过 \(host) 的 SSH 客户端连接").foregroundStyle(.secondary)
+                            TextField("主机别名或 user@host",text:$target)
+                        } else { Text(verbatim:destination).font(.callout).textSelection(.enabled) }
+                        TextField("输入或粘贴命令",text:$command,axis:.vertical)
+                            .font(.system(.body,design:.monospaced)).lineLimit(3...8)
+                    } footer: {
+                        Text(ssh ? "使用电脑上已信任、可免交互登录的主机。" : "每次启动新进程，命令不会发给 Codex。")
+                    }
+                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .disabled(state == "running")
+                    if state == "running" {
+                        Button("停止并断开",role:.destructive) { disconnect() }
+                    } else {
+                        Button("运行命令") { confirming = true }
+                            .disabled(command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ||
+                                      command.utf16.count > 16000 || (ssh && target.isEmpty))
+                    }
+                } else if state == "connecting" { ProgressView("正在连接电脑…") }
+                else { Button("重新连接") { connect() } }
+                if !message.isEmpty { Text(verbatim:message).font(.callout) }
+                if !output.isEmpty {
+                    Section {
+                        Button("复制输出",systemImage:"doc.on.doc") { UIPasteboard.general.string = output }
+                        Text(verbatim:output).font(.system(.callout,design:.monospaced)).textSelection(.enabled)
+                    }
+                }
+            }
+            .navigationTitle("远程终端").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("关闭") { dismiss() } }
+            .alert("确认运行命令？",isPresented:$confirming) {
+                Button("取消",role:.cancel) {}
+                Button("运行") {
+                    guard state == "ready" else { return }
+                    state = "running"
+                    message = "运行中 · 最长 60 秒，关闭会断开终端"
+                    output = ""
+                    wire.send(["op":"run","mode":ssh ? "ssh":"local","target":target,"command":command])
+                    wire.expectResponse(in:75)
+                }
+            } message: { Text(verbatim:destination+"\n\n"+command) }
+        }
+        .onAppear { connect() }
+        .onDisappear { wire.stop(); wire.onPacket = nil; wire.onDisconnect = nil }
+        .onChange(of:ssh) { _, _ in message = ""; output = "" }
+    }
+
+    private func disconnect() {
+        wire.stop()
+        confirming = false
+        message = state == "running" ? "终端已断开，命令可能已执行，请核对结果。" : "终端已断开，请检查连接和授权。"
+        state = "disconnected"
+    }
+
+    private func connect() {
+        guard let access = pair.terminalAccess() else {
+            state = "disconnected"
+            message = "无法访问终端钥匙串。"
+            return
+        }
+        state = "connecting"
+        message = ""
+        let tried = !code.isEmpty
+        wire.onDisconnect = { _ in disconnect() }
+        wire.onPacket = { reply in
+            switch reply.string("type") {
+            case "locked":
+                wire.stop()
+                state = "locked"
+                if tried { message = "授权码无效或已过期。" }
+            case "terminal":
+                host = reply.string("host")
+                cwd = reply.string("cwd")
+                shell = reply.string("shell")
+                state = "ready"
+            case "result":
+                output = reply.string("output")
+                message = reply["error"] as? String ?? ("退出码 \(reply.integer("exit"))" + (output.isEmpty ? " · 无输出" : ""))
+                state = "ready"
+            default:
+                disconnect()
+                message = reply["message"] as? String ?? "请更新电脑连接程序后再使用终端。"
+            }
+        }
+        wire.start(pair,hello:["op":"terminal","token":pair.token,"id":thread,"access":access,"code":code])
+        code = ""
     }
 }
 
@@ -238,6 +373,7 @@ struct SettingsView: View {
     @AppStorage("font") private var font = 16
     @AppStorage("notify") private var notify = true
     @AppStorage("sound") private var sound = true
+    @State private var page = 0
     @State private var removing = false
     @State private var checking = false
     @State private var update = ""
@@ -263,41 +399,77 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Stepper("聊天字号  \(font)",value:$font,in:12...22)
-                Section {
-                    Picker("下一步预测",selection:$remote.predictor) {
-                        Text("关闭").tag("off")
-                        ForEach(remote.choices.filter { ($0["levels"] as? [String] ?? []).contains("low") },id:\.rowID) { item in
-                            Text(item.string("name")).tag(item.rowID)
-                        }
-                    }
-                } footer: { Text("使用低思考，每轮额外调用一次模型。箭头只填入草稿。") }
-                Section {
-                    Toggle("完成与授权通知",isOn:$notify)
-                    Toggle("通知提示音",isOn:$sound).disabled(!notify)
-                    Button("系统通知设置") {
-                        if let url = URL(string:UIApplication.openNotificationSettingsURLString) { UIApplication.shared.open(url) }
-                    }
-                } footer: { Text("通知依赖与电脑的连接。iOS 挂起应用后，回到前台会同步最新进度。") }
-                Section("连接电脑") { AddressButtons { dismiss() } }
-                Section("应用更新") {
-                    Button(checking ? "检查中…" : "从 GitHub 检查更新") {
-                        Task { await checkGitHub() }
-                    }.disabled(checking)
-                    if !update.isEmpty {
-                        Text(update).foregroundStyle(.secondary)
-                        Link("查看 GitHub 发布页", destination:releases)
-                    }
+            VStack(spacing: 0) {
+                Picker("设置分类", selection: $page) {
+                    Text("聊天").tag(0)
+                    Text("通知").tag(1)
+                    Text("连接与更新").tag(2)
                 }
-                Button("解除配对",role:.destructive) { removing = true }
-                    .confirmationDialog("下次使用需要重新扫码",isPresented:$removing) {
-                        Button("解除配对",role:.destructive) { dismiss(); remote.forget() }
-                    }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.top, 8)
+                TabView(selection: $page) {
+                    chatSettings.tag(0)
+                    notifications.tag(1)
+                    connectionSettings.tag(2)
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
             }
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() } }
             .onAppear { if remote.connected && remote.choices.isEmpty { remote.send("models") } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var chatSettings: some View {
+        Form {
+            Stepper("聊天字号  \(font)",value:$font,in:12...22)
+            Section {
+                Picker("下一步预测",selection:$remote.predictor) {
+                    Text("关闭").tag("off")
+                    ForEach(remote.choices.filter { ($0["levels"] as? [String] ?? []).contains("low") },id:\.rowID) { item in
+                        Text(item.string("name")).tag(item.rowID)
+                    }
+                }
+            } footer: { Text("使用低思考，每轮额外调用一次模型。箭头只填入草稿。") }
+        }
+    }
+
+    private var notifications: some View {
+        Form {
+            Section {
+                Toggle("完成与授权通知",isOn:$notify)
+                Toggle("通知提示音",isOn:$sound).disabled(!notify)
+                Button("系统通知设置") {
+                    if let url = URL(string:UIApplication.openNotificationSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            } footer: { Text("通知依赖与电脑的连接。iOS 挂起应用后，回到前台会同步最新进度。") }
+        }
+    }
+
+    private var connectionSettings: some View {
+        Form {
+            Section("连接电脑") {
+                if remote.connected { LabeledContent("当前连接", value: remote.route) }
+                AddressButtons { dismiss() }
+            }
+            Section("应用更新") {
+                Button(checking ? "检查中…" : "从 GitHub 检查更新") {
+                    Task { await checkGitHub() }
+                }.disabled(checking)
+                if !update.isEmpty {
+                    Text(update).foregroundStyle(.secondary)
+                    Link("查看 GitHub 发布页", destination:releases)
+                }
+            }
+            Button("解除配对",role:.destructive) { removing = true }
+                .confirmationDialog("下次使用需要重新扫码",isPresented:$removing) {
+                    Button("解除配对",role:.destructive) { dismiss(); remote.forget() }
+                }
         }
     }
 }
@@ -307,26 +479,20 @@ private struct AddressButtons: View {
     @Environment(\.scenePhase) var phase
     @StateObject private var request = IPRequest()
     @State private var ip = ""
-    @State private var mesh = false
     @State private var open = false
     var done: () -> Void = {}
 
     var body: some View {
-        HStack(spacing:24) {
-            Button("输入 IP 连接") { mesh = false; open = true }
-            Button("CF 连接") { mesh = true; open = true }
-        }
+        Button("输入 IP 连接") { open = true }
         .buttonStyle(.borderless)
         .sheet(isPresented:$open, onDismiss:{ request.cancel() }) {
             NavigationStack {
                 Form {
                     Section {
-                        TextField(mesh ? "电脑的 Mesh IPv4 地址" : "电脑的 IPv4 地址",text:$ip)
+                        TextField("电脑的 IPv4 地址",text:$ip)
                             .keyboardType(.decimalPad).disabled(request.busy)
                     } footer: {
-                        if mesh {
-                            Text("两端用 Cloudflare One 加入同一 Zero Trust 组织。在电脑端点「CF 连接」核对 Mesh 地址。")
-                        } else { Text("输入电脑连接窗口中的局域网或私人 VPN 地址。") }
+                        Text("输入电脑连接窗口中的局域网或私人 VPN 地址。")
                     }
                     if !request.message.isEmpty {
                         Section {
@@ -339,7 +505,7 @@ private struct AddressButtons: View {
                     }
                     if !request.busy {
                         Button("请求配对") {
-                            request.start(ip.trimmingCharacters(in:.whitespacesAndNewlines),mesh:mesh) { value in
+                            request.start(ip.trimmingCharacters(in:.whitespacesAndNewlines)) { value in
                                 open = false
                                 remote.pairWith(value)
                                 done()
@@ -349,7 +515,7 @@ private struct AddressButtons: View {
                         Button("一致，同意配对") { request.confirm() }.disabled(request.confirmed)
                     }
                 }
-                .navigationTitle(mesh ? "CF 连接" : "输入 IP 连接")
+                .navigationTitle("输入 IP 连接")
                 .toolbar { Button("取消") { request.cancel(); open = false } }
                 .onChange(of:phase) { _, next in if next == .background { request.cancel(); open = false } }
             }

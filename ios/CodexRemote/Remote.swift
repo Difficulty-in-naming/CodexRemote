@@ -51,7 +51,8 @@ extension Dictionary where Key == String, Value == Any {
         let content: String
     }
 
-    private let wire = Connection()
+    let wire = Connection()
+    @Published private(set) var route = ""
     private let defaults = UserDefaults.standard
     private var active = false
     private var compact = false
@@ -123,6 +124,7 @@ extension Dictionary where Key == String, Value == Any {
         retry?.cancel()
         guard let pair else { return }
         if wire.connected && connected {
+            wire.probeDirect(pair)
             wire.expectResponse(in: 15)
             sync()
         } else {
@@ -134,6 +136,7 @@ extension Dictionary where Key == String, Value == Any {
     func suspend() {
         active = false
         retry?.cancel()
+        wire.pauseProbes()
         if connected { send("open", ["id":"","suspend":true]) }
     }
 
@@ -366,7 +369,12 @@ extension Dictionary where Key == String, Value == Any {
             wire.stop()
             status = "配对码已失效，请重新配对"
             return
+        case "routes":
+            if let pair, !pair.remember(m) { error = "无法把备用连接存入钥匙串" }
+            return
         case "ready":
+            route = wire.relayed ? "Cloudflare 中继" : "直连"
+            if active, let pair { wire.probeDirect(pair) }
             compact = true
             if active { sync() }
             return

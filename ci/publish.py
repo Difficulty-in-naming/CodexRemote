@@ -30,10 +30,10 @@ with tempfile.TemporaryDirectory(dir=os.environ["CI_ROOT"]) as tmp:
     run("git", "checkout", "-q", "--detach", "FETCH_HEAD")
     if subprocess.check_output(["git","rev-parse","HEAD"]).decode().strip() != sha or subprocess.check_output(["git","status","--porcelain"]):
         sys.exit("Signing checkout mismatch")
-    # Keep the new image dependency local to the verified signing workspace.
+    # Keep the runtime dependencies local to the verified signing workspace.
     deps = Path(tmp) / "deps"
-    pillow = next(row for row in Path("ci/requirements.txt").read_text().splitlines() if row.startswith("pillow=="))
-    run("python", "-m", "pip", "install", "--only-binary=:all:", "--target", str(deps), pillow)
+    runtime = [row for row in Path("ci/requirements.txt").read_text().splitlines() if row.startswith(("pillow==","websockets=="))]
+    run("python", "-m", "pip", "install", "--only-binary=:all:", "--target", str(deps), *runtime)
     os.environ["PYTHONPATH"] = str(deps)
     run("python", "test_connection.py")
     run("pwsh", "-NoProfile", "-File", "build.ps1", "-AndroidOnly", "-Sdk", os.environ["ANDROID_HOME"])
