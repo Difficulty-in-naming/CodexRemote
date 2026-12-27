@@ -472,7 +472,7 @@ private struct GameSurface: UIViewRepresentable {
         guard copied == noErr, CMSampleBufferCreateReady(allocator:nil,dataBuffer:block,formatDescription:format,
             sampleCount:1,sampleTimingEntryCount:1,sampleTimingArray:&timing,sampleSizeEntryCount:1,sampleSizeArray:&length,
             sampleBufferOut:&buffer) == noErr, let buffer else { return false }
-        buffer.sampleAttachments[0].displayImmediately = true
+        buffer.sampleAttachments[0][.displayImmediately] = true
         guard surface.renderer.status != .failed else { return false }
         surface.renderer.enqueue(buffer)
         return true
