@@ -4,9 +4,11 @@ import datetime as dt
 import errno
 import ipaddress
 import os
+import plistlib
 import queue
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -24,12 +26,65 @@ import relay
 from websockets.exceptions import WebSocketException
 if os.name == "nt":
     import win32crypt
+    import winreg
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from server import Bridge, VERSION, linked_session
 
 PORT = 47653
+USB_PORT = 47655
+
+
+def login_start(enabled=None):
+    args = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        args.append(str(Path(__file__).resolve()))
+    args.append("--autostart")
+    if os.name == "nt":
+        command = subprocess.list2cmdline(args)
+        key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        rights = winreg.KEY_QUERY_VALUE | (winreg.KEY_SET_VALUE if enabled is not None else 0)
+        try:
+            open_key = winreg.CreateKeyEx if enabled else winreg.OpenKey
+            with open_key(winreg.HKEY_CURRENT_USER, key, 0, rights) as run:
+                if enabled:
+                    winreg.SetValueEx(run, "CodexRemote", 0, winreg.REG_SZ, command)
+                elif enabled is False:
+                    winreg.DeleteValue(run, "CodexRemote")
+                return winreg.QueryValueEx(run, "CodexRemote")[0] == command
+        except FileNotFoundError:
+            if enabled:
+                raise
+            return False
+    label = "studio.minigames.codexremote.connect"
+    path = Path.home() / "Library/LaunchAgents" / (label + ".plist")
+    if enabled:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=args, RunAtLoad=True)))
+    elif enabled is False:
+        path.unlink(missing_ok=True)
+    return path.exists() and plistlib.loads(path.read_bytes()).get("ProgramArguments") == args
+
+
+def usb_route(adb):
+    def run(*args):
+        return subprocess.check_output([adb, "-d", *args], stderr=subprocess.DEVNULL, timeout=4,
+                                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+
+    endpoint = f"tcp:{USB_PORT}"
+    try:
+        for line in run("reverse", "--list").decode().splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[-2] == endpoint:
+                return "USB 直连就绪" if fields[-1] == endpoint else "USB 端口已占用"
+        apps = run("shell", "pm", "list", "packages", "studio.minigames.codexremote").splitlines()
+        if not {b"package:studio.minigames.codexremote", b"package:studio.minigames.codexremote.preview"}.intersection(apps):
+            return "USB · 请安装安卓客户端"
+        run("reverse", "--no-rebind", endpoint, endpoint)
+        return "USB 直连就绪"
+    except (OSError, subprocess.SubprocessError):
+        return "USB · 等待一台已授权调试的手机"
 
 
 def desktop_app():
@@ -108,7 +163,11 @@ class Window:
         self.store = base / "CodexRemote"
         self.home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
         self.ctx, self.pin, self.token = identity(self.store)
+        self.adb = shutil.which("adb")
+        self.usb_task = None
         ips = addresses()
+        if not ips and self.adb:
+            ips = ["127.0.0.1"]
         if not ips:
             raise ValueError("请先连接局域网或私人 VPN，再打开连接程序。")
         root.title(f"Codex 远程 · {VERSION}")
@@ -138,6 +197,7 @@ class Window:
         self.extra.pack(side="left")
         self.extra.bind("<<ComboboxSelected>>", lambda _: self.listen_extra())
         self.relay_task = None
+        self.usb_status = label("正在检查 USB…" if self.adb else "USB 直连需安装 ADB", 9, "#bbbbbb")
         self.relay_status = label("云中继未配置", 9, "#bbbbbb")
         self.secondary = None
         self.request = None
@@ -146,8 +206,19 @@ class Window:
         self.status = label("准备连接…", 11, "#86d9ae")
         label("配对码可控制本机 Codex，请勿分享", 10, "#bbbbbb")
         self.terminal_status = label("手机终端已关闭", 10, "#bbbbbb")
-        self.link_button = ttk.Button(root, text="联动打开 Codex", state="disabled", command=self.open_desktop)
-        self.link_button.pack(pady=(6,0))
+        options = tk.Frame(root, bg="#141414")
+        options.pack(pady=(6,0))
+        self.link_button = ttk.Button(options, text="联动打开 Codex", state="disabled", command=self.open_desktop)
+        self.link_button.pack(side="left", padx=10)
+        self.autostart = tk.BooleanVar()
+        toggle = tk.Checkbutton(options, text="开机自启", variable=self.autostart, command=self.toggle_startup,
+                                bg="#141414", fg="white", activebackground="#141414", activeforeground="white",
+                                selectcolor="#303030")
+        toggle.pack(side="left", padx=10)
+        try:
+            self.autostart.set(login_start())
+        except (OSError, plistlib.InvalidFileException):
+            toggle.configure(state="disabled", text="无法读取启动项")
         buttons = tk.Frame(root, bg="#141414")
         buttons.pack(pady=(10,20))
         self.copy_button = ttk.Button(buttons, text="复制配对码", command=self.copy)
@@ -169,6 +240,14 @@ class Window:
         else:
             self.run()
         self.poll()
+
+    def toggle_startup(self):
+        enabled = self.autostart.get()
+        try:
+            self.autostart.set(login_start(enabled))
+        except OSError as exc:
+            self.autostart.set(not enabled)
+            messagebox.showerror("开机自启", f"无法修改当前用户的登录启动项：{exc}", parent=self.root)
 
     def open_desktop(self):
         if not messagebox.askokcancel("联动打开 Codex",
@@ -193,6 +272,25 @@ class Window:
             self.messages.put("无法联动，请检查 Codex 桌面应用和 CLI。")
         finally:
             self.messages.put(("link", None))
+
+    async def usb(self):
+        try:
+            server = await self.listen("127.0.0.1", USB_PORT)
+        except OSError:
+            self.messages.put(("usb", "USB 端口已占用"))
+            return
+        try:
+            previous = None
+            while True:
+                status = await asyncio.to_thread(usb_route, self.adb)
+                if status != previous:
+                    self.messages.put(("usb", status))
+                    previous = status
+                await asyncio.sleep(4)
+        finally:
+            server.close()
+            server.close_clients()
+            await server.wait_closed()
 
     async def start_relay(self, ip):
         if self.relay_task:
@@ -347,6 +445,10 @@ class Window:
             if self.bridge is None:
                 self.bridge = Bridge(self.home, self.token, self.messages.put)
                 self.listener = None
+            if self.usb_task:
+                self.usb_task.cancel()
+                await asyncio.gather(self.usb_task, return_exceptions=True)
+                self.usb_task = None
             if self.bridge.token != self.token:
                 self.bridge.terminal.revoke()
             self.bridge.token = self.token
@@ -384,6 +486,8 @@ class Window:
                     break
             else:
                 self.listener = await self.listen(ip, PORT)
+            if self.adb:
+                self.usb_task = asyncio.create_task(self.usb())
             await self.start_relay(ip)
             self.address_file.write_text(ip)
             self.messages.put(None)
@@ -407,6 +511,8 @@ class Window:
                     else:
                         self.terminal_status.configure(text="手机终端已关闭", fg="#bbbbbb")
                         self.terminal_button.configure(text="授权终端")
+                elif message[0] == "usb":
+                    self.usb_status.configure(text=message[1])
                 elif message[0] == "relay":
                     self.relay_status.configure(text=message[1])
                 elif message[0] == "link":
@@ -450,6 +556,8 @@ class Window:
                     if server:
                         server.close()
                         server.abort_clients()
+                if self.usb_task:
+                    self.usb_task.cancel()
                 if self.relay_task:
                     self.relay_task.cancel()
                 runner.run(self.bridge.codex.close())
@@ -479,8 +587,21 @@ if __name__ == "__main__":
             assert window.image.width() > 0
         root.destroy()
         sys.exit(0)
-    try:
-        window = Window(root)
-        root.mainloop()
-    except Exception as exc:
-        messagebox.showerror("Codex 远程", str(exc))
+    automatic = "--autostart" in sys.argv
+
+    def launch(retries=15):
+        try:
+            if automatic and retries and not addresses():
+                root.after(3000, launch, retries-1)
+                return
+            Window(root)
+            if automatic:
+                root.iconify()
+        except Exception as exc:
+            messagebox.showerror("Codex 远程", str(exc))
+            root.destroy()
+
+    if automatic:
+        root.withdraw()
+    launch()
+    root.mainloop()

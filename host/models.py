@@ -8,6 +8,43 @@ from pathlib import Path
 LEVELS = ("low", "medium", "high", "xhigh")
 
 
+def gateway_url():
+    # Match the configured relay, never send an untranslated sample to an arbitrary provider.
+    root = Path(os.environ.get("APPDATA", Path.home()/"Library/Application Support")) / "Codex++"
+    try:
+        settings = json.loads((root / "user_scripts.json").read_bytes())["configs"]["user:next-step-prediction"]
+        if settings.get("mode") == "gateway":
+            return settings["gatewayUrl"].strip().rstrip("/")
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        pass
+    return ""
+
+
+async def prediction_mode(client, db, tid):
+    # Only the host can opt a verified third-party provider into a new model call.
+    try:
+        config = (await client.call("config/read", includeLayers=False))["config"]
+        provider = config.get("model_provider")
+        if not provider or provider == "openai":
+            return "desktop"
+        if tid:
+            row = db.state.execute("SELECT model_provider FROM threads WHERE id=?", (tid,)).fetchone()
+            if not row or row[0] != provider:
+                return "desktop"
+        profile = config["model_providers"][provider]
+        url = (profile.get("base_url") or "").rstrip("/")
+        if not url or profile.get("requires_openai_auth"):
+            return "desktop"
+        account = (await client.call("account/read", refreshToken=False))["account"]
+        if account is not None and account.get("type") != "apiKey":
+            return "desktop"
+        if provider == "custom" and url == gateway_url():
+            return "gateway"
+        return "model"
+    except (ValueError, KeyError, OSError, TimeoutError, TypeError, AttributeError):
+        return "desktop"
+
+
 def auto_rules():
     root = Path(os.environ.get("APPDATA", Path.home()/"Library/Application Support")) / "Codex++"
     ext = root / "user_scripts/auto-reasoning-effort"

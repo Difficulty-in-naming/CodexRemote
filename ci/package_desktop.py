@@ -27,6 +27,7 @@ def run(*args):
 options = ["--onedir", "--osx-bundle-identifier", "studio.minigames.codexremote.connect"] if mac else ["--onefile"]
 run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--windowed", *options, "--noupx",
     "--name", name, "--log-level", "WARN", "--distpath", out, "--specpath", out, "--workpath", out/"pkg",
+    "--add-data", str(src/"host/GameView.cs")+":.",
     "--exclude-module", "numpy", "--exclude-module", "cv2",
     "--exclude-module", "matplotlib", src/"host/desktop.py")
 

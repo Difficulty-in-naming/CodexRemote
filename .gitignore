@@ -26,3 +26,4 @@ xcuserdata/
 .dev.vars*
 relay.json
 node_modules/
+/work/image-prepare-cache/

@@ -17,6 +17,8 @@ final class Composer extends LinearLayout {
     private final UsageBar stats;
     private final ScrollView queueBox;
     final EditText input;
+    final PlayNotes notes;
+    private String sentNotes="", sentMessage="";
     private final TextView suggestion, model, effort, submit;
     private JSONObject selection, sentSelection, usage;
     private String sentKey="", sentText="", ticket="", prediction="", queueKey="";
@@ -53,6 +55,8 @@ final class Composer extends LinearLayout {
         editor.setBackground(ui.outlined(0xff222222,0xff3a3a3a,23));
         editor.setPadding(ui.dp(16),ui.dp(6),ui.dp(9),ui.dp(6));
         addView(editor,FILL,FIT);
+        notes=new PlayNotes(ui);
+        editor.addView(notes,FILL,FIT);
         FrameLayout entry=new FrameLayout(a);
         editor.addView(entry,FILL,FIT);
         input=ui.edit("输入消息");
@@ -161,6 +165,7 @@ final class Composer extends LinearLayout {
         ticket=prediction=queueKey="";
         queue(new JSONArray());
         loading=true;
+        notes.load();
         input.setText(a.saved("draft:"+ui.draftKey()));
         input.setSelection(input.length());
         loading=false;
@@ -385,19 +390,27 @@ final class Composer extends LinearLayout {
         String saved=a.saved("predictionModel");
         return saved.isEmpty()?"gpt-6.3-astra":saved;
     }
+    boolean automaticPredictions() {
+        String saved=a.saved("automaticPredictions");
+        return saved.isEmpty()?!"off".equals(predictionModel()):"on".equals(saved);
+    }
     private boolean predict() {
         JSONObject turn=ui.transcript.last();
-        String model=predictionModel(), id=str(turn,"id");
+        String mode=str(ui.menu,"predictionMode"), id=str(turn,"id");
+        boolean manual="model".equals(mode);
+        String model=manual?predictionModel():"";
+        boolean enabled=manual?!"off".equals(model) && levels(choice(model)).contains("low")
+                :("desktop".equals(mode) || "gateway".equals(mode)) && automaticPredictions();
         boolean ready=a.foreground && ui.connected && ui.canPredict && !ui.current.isEmpty()
-                && input.length()==0 && !waiting() && queued.length()==0 && !"off".equals(model)
+                && input.length()==0 && notes.empty() && !waiting() && queued.length()==0 && enabled
                 && "completed".equals(str(ui.thread(),"status")) && "completed".equals(str(turn,"status"))
-                && id.equals(str(ui.thread(),"turn")) && !str(turn,"answer").isEmpty()
-                && levels(choice(model)).contains("low");
-        String key=ui.current+":"+id+":"+model;
+                && id.equals(str(ui.thread(),"turn")) && !str(turn,"answer").isEmpty();
+        String key=ui.current+":"+id+":"+mode+":"+model;
         if (ready && !ticket.equals(key)) {
             ticket=key;
             prediction="";
-            ui.send("predict","turn",id,"model",model);
+            if (manual) ui.send("predict","turn",id,"mode",mode,"model",model);
+            else ui.send("predict","turn",id,"mode",mode);
         }
         boolean show=ready && !prediction.isEmpty();
         ghost.setVisibility(show?VISIBLE:GONE);
@@ -405,13 +418,13 @@ final class Composer extends LinearLayout {
         return show;
     }
     void predicted(JSONObject m) {
-        if (!ticket.equals(str(m,"id")+":"+str(m,"turn")+":"+str(m,"model"))) return;
+        if (!ticket.equals(str(m,"id")+":"+str(m,"turn")+":"+str(m,"mode")+":"+str(m,"model"))) return;
         if (m.has("error")) ui.toast(str(m,"error"));
         prediction=str(m,"text");
         update();
     }
     void update() {
-        boolean busy=running(ui.thread()), typed=!input.getText().toString().trim().isEmpty();
+        boolean busy=running(ui.thread()), typed=!notes.empty() || !input.getText().toString().trim().isEmpty();
         boolean own=busy && ui.thread().optBoolean("mine");
         if (queued.length()!=0 && (canSteer!=canSendNow() || starting!=(!busy && ui.connected))) queue(queued);
         boolean stop=own && !typed;
@@ -448,15 +461,19 @@ final class Composer extends LinearLayout {
     private void submit(String op,boolean inherit) {
         if (!ui.connected || waiting() || ui.draftKey().isEmpty()) return;
         String value=input.getText().toString();
-        if (value.trim().isEmpty()) return;
+        String message=notes.message(value).trim();
+        if (message.isEmpty()) return;
+        if (message.codePointCount(0,message.length())>16000) { ui.toast("消息和标签超过 16000 字，请缩短后发送"); return; }
         conflict.setVisibility(GONE);
+        sentNotes=notes.serialized();
+        sentMessage=message;
         sentKey=ui.draftKey();
         sentText=value;
         sentSelection=inherit?null:selection;
         optimistic=!running(ui.thread()) && queued.length()==0 && op.equals("send") && !ui.current.isEmpty();
         if (optimistic) ui.starting(ui.current);
-        if (!running(ui.thread()) && queued.length()==0) ui.transcript.outgoing(value.trim(),null);
-        ui.send(op,"text",value.trim(),"project",ui.project.isEmpty()?"-":ui.project,"selection",sentSelection);
+        if (!running(ui.thread()) && queued.length()==0) ui.transcript.outgoing(message,null);
+        ui.send(op,"text",message,"project",ui.project.isEmpty()?"-":ui.project,"selection",sentSelection);
         update();
         ui.transcript.end();
     }
@@ -466,11 +483,15 @@ final class Composer extends LinearLayout {
             String key=sentKey;
             sentKey="";
             if (key.isEmpty()) return;
+            if (!sentNotes.isEmpty() && sentNotes.equals(a.saved("notes:"+key))) {
+                a.save("notes:"+key,"");
+                if (key.equals(ui.draftKey())) notes.load();
+            }
             if (sentText.equals(a.saved("draft:"+key))) a.save("draft:"+key,"");
             if (key.equals(ui.draftKey()) && sentText.contentEquals(input.getText())) input.setText("");
             if (optimistic && m.has("queuedId")) ui.queuedStart(id,str(m,"queuedId"));
             if (m.has("queuedId") && id.equals(ui.current)) {
-                queued.put(obj("id",str(m,"queuedId"),"text",sentText.trim()));
+                queued.put(obj("id",str(m,"queuedId"),"text",sentMessage));
                 queue(queued);
             }
             if (!id.equals(str(m,"origin"))) {
@@ -497,7 +518,7 @@ final class Composer extends LinearLayout {
     }
     void error(JSONObject m) {
         String op=str(m,"op"), code=str(m,"code"), msg=str(m,"message");
-        boolean same=sentKey.equals(ui.draftKey()) && !sentKey.isEmpty() && sentText.contentEquals(input.getText());
+        boolean same=sentKey.equals(ui.draftKey()) && !sentKey.isEmpty() && sentText.contentEquals(input.getText()) && sentNotes.equals(notes.serialized());
         if (op.isEmpty() || op.equals("send") || op.equals("forkSend")) {
             if (optimistic && waiting()) ui.cancelStart(sentKey);
             if (sentKey.equals(ui.draftKey()) && queued.length()==0) ui.transcript.outgoing("",null);

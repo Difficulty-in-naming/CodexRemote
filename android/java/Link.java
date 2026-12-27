@@ -20,6 +20,7 @@ import org.json.*;
 
 public class Link extends Service {
     static final String PREF = "pairing";
+    private static final int USB_PORT=47655;
     static final String PAIR = "CR1:(?:[0-9]{1,3}\\.){3}[0-9]{1,3}:47653:[A-Za-z0-9_-]{43}:[A-Za-z0-9_-]{43}";
     static volatile Link instance;
     static volatile Main screen;
@@ -49,7 +50,7 @@ public class Link extends Service {
     private boolean arrival;
     private final ConnectivityManager.NetworkCallback changes=new ConnectivityManager.NetworkCallback(){
         public void onAvailable(Network active) {
-            if (network!=null && !active.equals(network)) {
+            if (network!=null && !active.equals(network) && !usb(socket)) {
                 if (relayed(socket) && wifi()) probeSoon(true);
                 else close(socket);
             }
@@ -57,7 +58,7 @@ public class Link extends Service {
             synchronized (reconnect) { reconnect.notifyAll(); }
         }
         public void onLost(Network lost) {
-            if (lost.equals(network)) close(socket);
+            if (lost.equals(network) && !usb(socket)) close(socket);
         }
     };
     private final Runnable checkDirect=this::probe;
@@ -85,9 +86,16 @@ public class Link extends Service {
         if (socket==null) return "未连接";
         return path+(routes.has("url") && !relayed(socket)?" · 已配置中继":"");
     }
+    static boolean usb(Socket s) {
+        return s!=null && s.getPort()==USB_PORT && s.getInetAddress().isLoopbackAddress();
+    }
     private static boolean relayed(Socket s) {
         InetAddress peer=s==null?null:s.getInetAddress();
-        return peer!=null && peer.isLoopbackAddress();
+        return peer!=null && peer.isLoopbackAddress() && !usb(s);
+    }
+    private SSLSocket tryUsb(String pin) {
+        try { return tls(this,"127.0.0.1",USB_PORT,pin,true); }
+        catch (Exception unavailable) { return null; }
     }
     private boolean wifi() {
         ConnectivityManager cm=getSystemService(ConnectivityManager.class);
@@ -272,17 +280,14 @@ public class Link extends Service {
             edit.remove("approval:"+id);
             notifications.cancel(id, 2);
         }
-        if (before.isEmpty() && !read && row.optBoolean("unread") && !id.equals(visible))
+        boolean open = id.equals(visible);
+        boolean done = "completed".equals(state) && !turn.isEmpty()
+                && (event || !before.isEmpty() || row.optLong("done") >= since);
+        if (!open && !read && (done || (before.isEmpty() && row.optBoolean("unread"))))
             edit.putString("dot:"+id, turn);
-        if ("completed".equals(state) && !turn.isEmpty()
-                && (event || !before.isEmpty() || row.optLong("done") >= since)) {
-            if (id.equals(visible)) {
-                if (alerts.enabled()) alerts.chime(this);
-            } else {
-                if (!read) edit.putString("dot:"+id, turn);
-                notifyChat(row, "已完成");
-            }
-        }
+        if (!done || !row.optBoolean("mobileStarted")) return;
+        if (!open) notifyChat(row, "已完成");
+        else if (alerts.enabled()) alerts.chime(this);
     }
 
     private void update(JSONObject msg) throws JSONException {
@@ -381,6 +386,8 @@ public class Link extends Service {
                 return s;
             }
         }
+        SSLSocket wired=tryUsb(pair[3]);
+        if (wired!=null) return wired;
         JSONObject route=routes;
         java.util.Set<String> ips=addresses(pair);
         boolean cloud=route.has("url");
@@ -424,9 +431,13 @@ public class Link extends Service {
         SSLSocket s;
         SSLSocket current=socket;
         if (handover) s=tls(this,parts[1],47654,parts[3],true);
-        else if (request==null || current==null || current.getPort()==47654) s=fastest(parts);
-        else if (relayed(current)) s=Relay.open(routes,parts[3]);
-        else s=tls(this,current.getInetAddress().getHostAddress(),47653,parts[3],false);
+        else if (request==null || current==null || usb(current) || current.getPort()==47654) s=fastest(parts);
+        else {
+            // A cable can be connected after the chat was opened.
+            s="play".equals(request.optString("op")) ? tryUsb(parts[3]) : null;
+            if (s==null) s=relayed(current) ? Relay.open(routes,parts[3])
+                    : tls(this,current.getInetAddress().getHostAddress(),47653,parts[3],false);
+        }
         try {
             if (request != null) {
                 s.setSoTimeout(30000);
@@ -442,6 +453,8 @@ public class Link extends Service {
         } catch (Exception ex) { close(s); throw ex; }
     }
 
+    private volatile boolean playHost;
+
     SSLSocket media(String id, String key, boolean preview) throws Exception {
         return auxiliary(Views.obj("op","media","id",id,"key",key,"preview",preview));
     }
@@ -450,7 +463,7 @@ public class Link extends Service {
         SSLSocket session = socket;
         if (session==null || !foreground()) throw new IOException("已离线");
         String[] pair = code.split(":");
-        if (session.getPort()==47654) {
+        if (session.getPort()==47654 || ("play".equals(request.optString("op")) && !relayed(session) && !playHost)) {
             try { return connect(pair,true,request); }
             catch (ConnectException | SocketTimeoutException unavailable) { /* The new host reclaimed its normal listener. */ }
         }
@@ -538,12 +551,13 @@ public class Link extends Service {
                     if (Thread.currentThread().isInterrupted()) return;
                 }
                 catalog = null;
+                playHost=initial.optBoolean("play");
                 compact = "ready".equals(initial.optString("type"));
                 s.setSoTimeout(compact ? 375000 : 100000);
                 socket = s;
                 directError=relayError=sessionError="-";
                 retry = 1;
-                path=relayed(s)?"Cloudflare 中继":s.getInetAddress().getHostAddress().equals(parts[1])?"直连":"备用地址直连";
+                path=usb(s)?"USB 直连":relayed(s)?"Cloudflare 中继":s.getInetAddress().getHostAddress().equals(parts[1])?"直连":"备用地址直连";
                 state("已连接电脑 · "+path);
                 handler.post(()->{
                     probeSoon(false);

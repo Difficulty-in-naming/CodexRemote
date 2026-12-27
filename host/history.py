@@ -7,6 +7,7 @@ from pathlib import Path
 from media import local_path, media_links, safe_path
 
 
+MOBILE_PREFIX = "mobile:"
 DOCUMENT = re.compile(r"(?<!!)(\[[^\]\n]{1,256}\]\()<?([^()\r\n<>]{1,1024}\.(?:md|txt))>?\)", re.I)
 
 
@@ -93,6 +94,7 @@ class History:
         self.state = read_db(home / "state_5.sqlite")
         self.history = read_db(home / "thread_history_1.sqlite")
         self.queue = None
+        self.origins = {}
         self.metadata = {}
         self.revision = None
 
@@ -157,21 +159,40 @@ class History:
                 continue
             state = last["status"] if last else ""
             turn = live or (last["turn_id"] if last else "")
+            mobile = bool(last and turn == last["turn_id"] and self.mobile_started(tid, last))
             # A missing receipt or a receipt for the previous reply says nothing about this turn.
             desktop_read = bool(turn and not row["unread"] and row["last_published_turn"] == turn)
             title = row["name"] or question(row["title"] or "") or "新聊天"
             chats[tid] = dict(id=tid, name=" ".join(title.split())[:120], project=key,
                               group=groups[key][0] if key in groups else "未归入项目",
                               at=row["stamp"], status="inProgress" if live else state, unread=bool(row["unread"]),
-                              desktopRead=desktop_read, turn=turn, mine=bool(live),
+                              desktopRead=desktop_read, turn=turn, mine=bool(live), mobileStarted=mobile,
                               model=row["model"], effort=row["reasoning_effort"],
                               done=(last["completed_at"] or 0) if last else 0)
         return chats
 
     def latest(self, tid):
         return self.history.execute("""
-          SELECT turn_id,status,completed_at,rollout_ordinal FROM thread_turns
+          SELECT turn_id,status,completed_at,rollout_ordinal,first_user_item_id FROM thread_turns
           WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1""", (tid,)).fetchone()
+
+    def mobile_started(self, tid, turn):
+        # Only the first message starts a turn. Don't reparse its attachments on every poll.
+        first = turn["first_user_item_id"]
+        if not first:
+            return False
+        key = (turn["turn_id"], first)
+        cached = self.origins.get(tid)
+        if cached and cached[0] == key:
+            return cached[1]
+        row = self.history.execute("""
+          SELECT json_extract(item_json, '$.clientId') FROM thread_items
+          WHERE thread_id=? AND turn_id=? AND item_id=?""", (tid, *key)).fetchone()
+        if not row:
+            return False
+        mobile = (row[0] or "").startswith(MOBILE_PREFIX)
+        self.origins[tid] = (key, mobile)
+        return mobile
 
     def queued(self, tid):
         if self.queue is None:
@@ -183,7 +204,7 @@ class History:
         for key, payload in self.queue.execute(
                 "SELECT id,payload_json FROM queued_items WHERE thread_id=? ORDER BY queue_order", (tid,)):
             item = json.loads(payload).get("UserInput") or {}
-            if (item.get("client_id") or "").startswith("mobile:"):
+            if (item.get("client_id") or "").startswith(MOBILE_PREFIX):
                 text = "\n".join(p["text"] for p in item["content"] if p["type"] == "text")
                 entries.append(dict(id=key, text=text))
         return entries

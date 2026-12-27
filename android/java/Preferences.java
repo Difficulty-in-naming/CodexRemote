@@ -13,8 +13,8 @@ final class Preferences {
     private final Main a;
     private Views.Sheet dialog;
     private LinearLayout prediction;
-    private Switch notify,sound;
-    private TextView predict,check,note,online,release,route;
+    private Switch notify,sound,automatic;
+    private TextView predict,predictionNote,check,note,online,release,route;
     private Thread checking;
     private boolean viaGitHub;
     private String available="";
@@ -39,7 +39,7 @@ final class Preferences {
         return row;
     }
 
-    private Switch toggle(String name,boolean audio) {
+    private Switch toggle(String name) {
         Switch v=new Switch(a);
         v.setShowText(false);
         v.setText(name);
@@ -62,7 +62,6 @@ final class Preferences {
         v.setThumbDrawable(thumb);
         v.setThumbTintList(ColorStateList.valueOf(0xffffffff));
         v.setSplitTrack(false);
-        v.setOnClickListener(button->{ a.setAlert(audio,v.isChecked()); refresh(); });
         return v;
     }
 
@@ -123,6 +122,12 @@ final class Preferences {
         fontSettings();
         if (paired) {
             LinearLayout models=group(0);
+            automatic=toggle("下一步预测");
+            automatic.setOnClickListener(v->{
+                a.save("automaticPredictions",automatic.isChecked()?"on":"off");
+                ui.composer.update();
+            });
+            models.addView(automatic,FILL,FIT);
             prediction=line(models,"下一步预测");
             predict=ui.text("",Math.max(13,ui.font-1),0xffcccccc);
             predict.setSingleLine();
@@ -132,11 +137,13 @@ final class Preferences {
             ui.space(prediction,5);
             prediction.addView(ui.symbol(R.drawable.ic_chev,16,MUTED));
             ui.click(prediction,this::choose);
-            caption(models,"每轮额外调用一次模型，使用低思考。点灰色箭头只填入草稿，不会发送。");
+            predictionNote=caption(models,"");
         }
         LinearLayout alerts=group(1);
-        notify=toggle("完成与授权通知",false);
-        sound=toggle("通知提示音",true);
+        notify=toggle("完成与授权通知");
+        sound=toggle("通知提示音");
+        notify.setOnClickListener(v->{ a.setAlert(false,notify.isChecked()); refresh(); });
+        sound.setOnClickListener(v->{ a.setAlert(true,sound.isChecked()); refresh(); });
         alerts.addView(notify,FILL,FIT);
         ui.divider(alerts,0);
         alerts.addView(sound,FILL,FIT);
@@ -167,8 +174,8 @@ final class Preferences {
         dialog.setOnDismissListener(d->{
             dialog=null;
             prediction=null;
-            predict=check=note=online=release=route=null;
-            notify=sound=null;
+            predict=predictionNote=check=note=online=release=route=null;
+            notify=sound=automatic=null;
             available="";
             ui.removeCallbacks(timeout);
             a.cancelDownload();
@@ -188,14 +195,25 @@ final class Preferences {
         note.setText(!a.alerts.allowed()?"系统通知已关闭":a.alerts.blocked()?"系统禁止了提醒":
                 a.alerts.sound() && a.alerts.muted()?"系统已将通知静音":"");
         if (prediction==null) return;
+        String mode=ui.connected && ui.canPredict?str(ui.menu,"predictionMode"):"";
+        boolean manual="model".equals(mode);
+        prediction.setVisibility(manual?View.VISIBLE:View.GONE);
+        automatic.setVisibility(manual?View.GONE:View.VISIBLE);
+        automatic.setEnabled("desktop".equals(mode) || "gateway".equals(mode));
+        automatic.setChecked(automatic.isEnabled() && ui.composer.automaticPredictions());
+        if (!manual) {
+            predictionNote.setText("desktop".equals(mode)?"只显示联动桌面已有的建议。点灰色箭头填入草稿。":
+                    "gateway".equals(mode)?"使用网关的官方预测配置，可能消耗额度。点灰色箭头填入草稿。":
+                    !ui.connected?"请先连接电脑。":ui.menu==null?"正在读取预测设置…":"请将电脑连接程序更新至 1.0.25 或更高版本。");
+            return;
+        }
+        predictionNote.setText("每轮额外调用一次模型，使用低思考。点灰色箭头只填入草稿，不会发送。");
         String id=ui.composer.predictionModel(), label=id;
         JSONArray choices=array(ui.menu,"choices");
         for (int i=0;i<choices.length();i++) {
             JSONObject item=choices.optJSONObject(i);
             if (id.equals(str(item,"id"))) label=str(item,"name");
         }
-        prediction.setEnabled(ui.connected && ui.menu!=null && ui.canPredict);
-        prediction.setAlpha(prediction.isEnabled()?1f:.55f);
         predict.setText(id.equals("off")?"关闭":label);
     }
     private void choose() {

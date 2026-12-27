@@ -79,6 +79,7 @@ async def handover(tmp, bridge, tls, client, port, old):
     # Exercise the real listener switch on loopback without creating a Tk window.
     win = desktop.Window.__new__(desktop.Window)
     win.bridge, win.token, win.ctx = bridge, bridge.token, tls
+    win.adb, win.usb_task = None, None
     win.pin = bridge.pin
     win.store, win.address_file = tmp, tmp/"address.txt"
     win.messages, win.listener, win.relay_task = queue.Queue(), None, None
@@ -189,7 +190,7 @@ async def compact_sync(port, client, bridge):
     try:
         # Drive this test bridge's in-memory projection, never change local history.
         bridge.last = float("inf")
-        row = next(v for v in bridge.chats.values() if v["status"]=="completed")
+        row = dict(next(v for v in bridge.chats.values() if v["status"]=="completed"), mobileStarted=True, done=123)
         tid = row["id"]
         def change(**fields):
             bridge.chats = {**bridge.chats, tid:dict(row, **fields)}
@@ -218,11 +219,18 @@ async def compact_sync(port, client, bridge):
         assert event["key"] == 5 and "reason" not in event and "detail" not in event
         bridge.codex.approvals.clear()
         bridge.codex.preview.clear()
+        change(status="completed", turn="desktop", mobileStarted=False, unread=True, desktopRead=False)
+        w.write(line(dict(op="open", id="", suspend=True)))
+        w.write(line(dict(op="open", id="invalid")))
+        await read("error")  # No completion for the desktop turn.
+        desktop = bridge.chats[tid]
         change(status="completed", unread=True, desktopRead=False)
         w.write(line(dict(op="open", id="", suspend=True)))
         event = await read("completed")
         assert event["id"] == tid and event["turn"] == row["turn"] and "rows" not in event
-        assert not event["desktopRead"]
+        assert event["mobileStarted"] and not event["desktopRead"]
+        assert not list(server.notices({tid:desktop}, None, {}, {}, since=desktop["done"]))
+        assert list(server.notices({tid:bridge.chats[tid]}, None, {}, {}, since=row["done"])) == [event]
         # sync=True bypasses the cached rows. Supply a new receipt at the database boundary.
         refreshed = {**bridge.chats, tid:dict(row, unread=False, desktopRead=True)}
         with patch.object(bridge.db, "catalog", return_value=refreshed) as catalog:
@@ -230,7 +238,8 @@ async def compact_sync(port, client, bridge):
             resumed = await read("list")
             catalog.assert_called_once_with(bridge.codex.running)
         bridge.last = float("inf")
-        assert next(v for v in resumed["rows"] if v["id"] == tid)["desktopRead"]
+        resumed_row = next(v for v in resumed["rows"] if v["id"] == tid)
+        assert resumed_row["desktopRead"] and resumed_row["mobileStarted"]
         assert (await read("page"))["revision"] > page["revision"]
         await read("usage")
         # A receipt-only change must reach the list without replaying the completion or page.

@@ -7,6 +7,7 @@ import AVFoundation
 @main
 struct CodexRemoteApp: App {
     @StateObject private var remote = Remote()
+    @AppStorage("font") private var size = 14
     @UIApplicationDelegateAdaptor(Notifications.self) private var notifications
     @Environment(\.scenePhase) private var phase
 
@@ -14,9 +15,12 @@ struct CodexRemoteApp: App {
         WindowGroup {
             Group {
                 if remote.pair == nil { PairView() }
-                else { HomeView() }
+                else { HomeView().id(remote.pair?.scope) }
             }
             .environmentObject(remote)
+            .environment(\.chatSize,CGFloat(min(20,max(12,size))))
+            .font(.system(size:CGFloat(min(20,max(12,size)))))
+            .tint(Color.action).foregroundStyle(Color.ink)
             .onChange(of: phase, initial: true) { _, next in
                 if next == .active { remote.resume() }
                 if next == .background { remote.suspend() }
@@ -45,7 +49,8 @@ final class Notifications: NSObject, UIApplicationDelegate, UNUserNotificationCe
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completion([.banner,.sound])
+        let soundOnly = notification.request.content.userInfo["soundOnly"] as? Bool == true
+        completion(soundOnly ? [.sound] : [.banner,.sound])
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completion: @escaping () -> Void) {
@@ -61,28 +66,61 @@ struct PairView: View {
     @State private var code = ""
     @State private var scanning = false
     @State private var manual = false
+    @State private var settings = false
+    @FocusState private var enteringCode: Bool
     var body: some View {
-        VStack(spacing:20) {
-            Image(systemName:"terminal.fill").font(.system(size:50))
-            Text("连接电脑").font(.largeTitle.bold())
-            Text("在同一局域网或私人 VPN 内，打开电脑上的「Codex 远程连接」。")
-                .multilineTextAlignment(.center).foregroundStyle(.secondary)
-            if DataScannerViewController.isSupported {
-                Button("扫码连接",systemImage:"qrcode.viewfinder") {
-                    Task {
-                        if await AVCaptureDevice.requestAccess(for:.video), DataScannerViewController.isAvailable {
-                            scanning = true
-                        } else { manual = true; remote.error = "无法使用相机，请粘贴电脑配对码。" }
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing:0) {
+                    Path { path in
+                        path.move(to:CGPoint(x:19,y:23))
+                        path.addLine(to:CGPoint(x:34,y:35))
+                        path.addLine(to:CGPoint(x:19,y:48))
+                        path.move(to:CGPoint(x:38,y:48))
+                        path.addLine(to:CGPoint(x:53,y:48))
                     }
-                }.buttonStyle(.borderedProminent).controlSize(.large)
+                        .stroke(Color.chatBackground,style:StrokeStyle(lineWidth:5.3,lineCap:.round,lineJoin:.round))
+                        .frame(width:72,height:72).background(Color.ink,in:RoundedRectangle(cornerRadius:16))
+                        .accessibilityHidden(true)
+                    Text("连接电脑").font(.system(size:24,weight:.bold)).padding(.top,24)
+                    Text("打开电脑上的「Codex 远程连接」\n手机和电脑需在同一局域网或私人 VPN")
+                        .font(.system(size:14)).multilineTextAlignment(.center).lineSpacing(5)
+                        .foregroundStyle(Color.muted).padding(.top,16).padding(.bottom,32)
+                    if DataScannerViewController.isSupported {
+                        Button {
+                            Task {
+                                if await AVCaptureDevice.requestAccess(for:.video), DataScannerViewController.isAvailable {
+                                    scanning = true
+                                } else { manual = true; remote.error = "无法使用相机，请粘贴电脑配对码。" }
+                            }
+                        } label: {
+                            Label("扫码连接",systemImage:"qrcode.viewfinder")
+                        }.buttonStyle(PrimaryAction())
+                    }
+                    AddressButtons()
+                    Button("粘贴配对码") {
+                        manual.toggle()
+                        enteringCode = manual
+                    }.foregroundStyle(Color.muted).frame(minHeight:44)
+                    if manual || !DataScannerViewController.isSupported {
+                        HStack {
+                            SecureField("电脑上复制的配对码",text:$code)
+                                .focused($enteringCode).textInputAutocapitalization(.never)
+                                .padding(12).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
+                            Button("连接") { remote.pairWith(code); code = "" }.disabled(code.isEmpty)
+                        }
+                    }
+                }
+                .frame(maxWidth:340).padding(.horizontal,24).padding(.top,64).padding(.bottom,32)
+                .frame(maxWidth:.infinity,minHeight:geometry.size.height)
             }
-            AddressButtons()
-            if manual || !DataScannerViewController.isSupported {
-                SecureField("电脑上复制的配对码",text:$code).textFieldStyle(.roundedBorder).textInputAutocapitalization(.never)
-                Button("连接") { remote.pairWith(code) }.disabled(code.isEmpty)
-            } else { Button("粘贴配对码") { manual = true } }
         }
-        .padding(28).frame(maxWidth:440)
+        .overlay(alignment:.topTrailing) {
+            Button { settings = true } label: { ToolIcon(name:"gearshape",label:"设置") }
+                .padding(.trailing,7).padding(.top,10)
+        }
+        .background(Color.canvas.ignoresSafeArea())
+        .sheet(isPresented:$settings) { SettingsView() }
         .sheet(isPresented:$scanning) {
             NavigationStack {
                 QRScanner { value in
@@ -132,113 +170,9 @@ struct QRScanner: UIViewControllerRepresentable {
     }
 }
 
-struct HomeView: View {
-    @EnvironmentObject var remote: Remote
-    @State private var query = ""
-    @State private var settings = false
-    @State private var terminal = false
-    @State private var projects = false
-    @State private var expanded = Set<String>()
-    @State private var initialized = false
-    private var filtered: [Packet] {
-        remote.rows.filter { query.isEmpty || ($0.string("name")+" "+$0.string("group")).localizedCaseInsensitiveContains(query) }
-    }
-    private func groups(_ rows: [Packet]) -> [String] {
-        var seen = Set<String>()
-        return rows.map { $0.string("project") }.filter { seen.insert($0).inserted }
-    }
-    private func name(_ id: String) -> String {
-        remote.rows.first { $0.string("project") == id }?.string("group") ?? "未归入项目"
-    }
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(groups(filtered),id:\.self) { key in
-                    let items = filtered.filter { $0.string("project") == key }
-                    Section {
-                        DisclosureGroup(isExpanded:Binding(get:{ !query.isEmpty || expanded.contains(key) },
-                            set:{ show in
-                                if show { expanded.insert(key) } else { expanded.remove(key) }
-                            })) {
-                            ForEach(items,id:\.rowID) { row in
-                                Button { remote.open(row.rowID) } label: {
-                                    HStack {
-                                        if row.running { ProgressView().controlSize(.small) }
-                                        else if remote.unread.contains(row.rowID) { Circle().fill(.blue).frame(width:9,height:9) }
-                                        Text(row.string("name")).lineLimit(1)
-                                        Spacer()
-                                        Text(Date(timeIntervalSince1970:Double(row.integer("at"))),format:.dateTime.month(.twoDigits).day(.twoDigits))
-                                            .foregroundStyle(.secondary).font(.caption).lineLimit(1)
-                                    }
-                                }.tint(.primary)
-                                .contextMenu { CopyActions(id:row.rowID) }
-                            }
-                        } label: {
-                            Label(name(key),systemImage:"folder")
-                            Spacer()
-                            if !expanded.contains(key) && items.contains(where: { $0.running }) { ProgressView() }
-                            if !expanded.contains(key) && items.contains(where: { remote.unread.contains($0.rowID) }) {
-                                Circle().fill(.blue).frame(width:9,height:9)
-                            }
-                            Text("\(items.count)").foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            .navigationTitle("所有聊天")
-            .searchable(text:$query,prompt:"搜索聊天或项目")
-            .onChange(of:remote.rows.count,initial:true) { _, count in
-                if count > 0 && !initialized {
-                    expanded = Set(groups(remote.rows).prefix(2))
-                    initialized = true
-                }
-            }
-            .toolbar {
-                terminalButton
-                Button("新建聊天",systemImage:"square.and.pencil") { projects = true }.disabled(!remote.connected)
-                Button("设置",systemImage:"gearshape") { settings = true }
-            }
-            .confirmationDialog("选择项目",isPresented:$projects) {
-                ForEach(groups(remote.rows).filter { $0 != "-" },id:\.self) { key in
-                    Button(name(key)) { remote.open("",project:key) }
-                }
-                Button("未归入项目") { remote.open("",project:"-") }
-            }
-            .navigationDestination(isPresented:Binding(get:{ remote.inChat },set:{ if !$0 && remote.inChat { remote.open("") } })) {
-                Conversation().toolbar {
-                    terminalButton
-                    Button("设置",systemImage:"gearshape") { settings = true }
-                    if !remote.current.isEmpty { Menu("会话操作",systemImage:"ellipsis") { CopyActions(id:remote.current) } }
-                }
-            }
-        }
-        .safeAreaInset(edge:.top) {
-            if !remote.connected {
-                HStack { Text(remote.status); Button("重新配对") { remote.forget() } }
-                    .font(.subheadline).frame(maxWidth:.infinity).padding(8).background(.thinMaterial)
-            }
-        }
-        .sheet(isPresented:$settings) { SettingsView() }
-        .sheet(isPresented:$terminal) {
-            if let pair = remote.pair { TerminalView(pair:pair,thread:remote.current) }
-        }
-        .onChange(of:remote.current) { _, _ in terminal = false }
-        .task {
-            if UserDefaults.standard.object(forKey:"notify") as? Bool != false {
-                _ = try? await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound])
-            }
-        }
-    }
-
-    private var terminalButton: some View {
-        Button("远程终端",systemImage:"terminal") { terminal = true }.disabled(!remote.connected)
-    }
-}
-
-private struct TerminalView: View {
+struct TerminalView: View {
     let pair: Pairing
     let thread: String
-    @Environment(\.dismiss) private var dismiss
     @State private var wire = Connection()
     @State private var state = "connecting"
     @State private var code = ""
@@ -252,69 +186,82 @@ private struct TerminalView: View {
     @State private var message = ""
     @State private var output = ""
 
+    private var address: String { target.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var destination: String {
-        ssh ? "\(host) → SSH · \(target)" : "\(host) · \(shell)\n\(cwd)"
+        ssh ? "\(host) → SSH · \(address)" : "\(host) · \(shell)\n\(cwd)"
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if state == "locked" {
-                    Section {
-                        SecureField("8 位终端授权码",text:$code).keyboardType(.numberPad)
-                        Button("授权此手机") { connect() }.disabled(code.count != 8)
-                    } footer: { Text("在电脑连接程序点「授权终端」，输入一次性授权码。仅此手机可用，电脑端退出后失效。") }
-                } else if state == "ready" || state == "running" {
-                    Section {
-                        Picker("终端",selection:$ssh) {
-                            Text(shell).tag(false)
-                            Text("SSH").tag(true)
-                        }.pickerStyle(.segmented)
-                        if ssh {
-                            Text("通过 \(host) 的 SSH 客户端连接").foregroundStyle(.secondary)
-                            TextField("主机别名或 user@host",text:$target)
-                        } else { Text(verbatim:destination).font(.callout).textSelection(.enabled) }
-                        TextField("输入或粘贴命令",text:$command,axis:.vertical)
-                            .font(.system(.body,design:.monospaced)).lineLimit(3...8)
-                    } footer: {
-                        Text(ssh ? "使用电脑上已信任、可免交互登录的主机。" : "每次启动新进程，命令不会发给 Codex。")
-                    }
-                    .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    .disabled(state == "running")
-                    if state == "running" {
-                        Button("停止并断开",role:.destructive) { disconnect() }
-                    } else {
-                        Button("运行命令") { confirming = true }
-                            .disabled(command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ||
-                                      command.utf16.count > 16000 || (ssh && target.isEmpty))
-                    }
-                } else if state == "connecting" { ProgressView("正在连接电脑…") }
-                else { Button("重新连接") { connect() } }
-                if !message.isEmpty { Text(verbatim:message).font(.callout) }
+        MobileSheet(title:"远程终端",close:"关闭") {
+            if state == "locked" {
+                SecureField("8 位终端授权码",text:$code).keyboardType(.numberPad)
+                    .padding(12).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
+                Text("在电脑连接程序点「授权终端」，输入一次性授权码。仅此手机可用，电脑端退出后失效。")
+                    .foregroundStyle(Color.muted).padding(.top,10)
+            } else if state == "ready" || state == "running" {
+                terminalForm.disabled(state == "running")
+            } else if state == "connecting" { ProgressView("正在连接电脑…") }
+            HStack {
+                Text(verbatim:message).font(.system(size:13)).foregroundStyle(Color.muted)
+                Spacer()
                 if !output.isEmpty {
-                    Section {
-                        Button("复制输出",systemImage:"doc.on.doc") { UIPasteboard.general.string = output }
-                        Text(verbatim:output).font(.system(.callout,design:.monospaced)).textSelection(.enabled)
+                    Button { UIPasteboard.general.string = output } label: {
+                        ToolIcon(name:"doc.on.doc",label:"复制输出")
                     }
                 }
+            }.padding(.vertical,10)
+            if !output.isEmpty {
+                Text(verbatim:output).font(.system(.callout,design:.monospaced)).textSelection(.enabled)
+                    .padding(12).frame(maxWidth:.infinity,alignment:.leading)
+                    .background(Color(rgb:0x101011),in:RoundedRectangle(cornerRadius:14)).padding(.bottom,10)
             }
-            .navigationTitle("远程终端").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("关闭") { dismiss() } }
-            .alert("确认运行命令？",isPresented:$confirming) {
-                Button("取消",role:.cancel) {}
-                Button("运行") {
-                    guard state == "ready" else { return }
-                    state = "running"
-                    message = "运行中 · 最长 60 秒，关闭会断开终端"
-                    output = ""
-                    wire.send(["op":"run","mode":ssh ? "ssh":"local","target":target,"command":command])
-                    wire.expectResponse(in:75)
-                }
-            } message: { Text(verbatim:destination+"\n\n"+command) }
+            if state == "running" {
+                Button("停止并断开") { disconnect() }.buttonStyle(PrimaryAction(destructive:true))
+            } else if state == "ready" {
+                Button("运行命令") { confirming = true }
+                    .buttonStyle(PrimaryAction())
+                    .disabled(command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ||
+                              command.utf16.count > 16000 || (ssh && address.isEmpty))
+            } else if state != "connecting" {
+                Button(state == "locked" ? "授权此手机" : "重新连接") { connect() }
+                    .buttonStyle(PrimaryAction())
+                    .disabled(state == "locked" && code.range(of:"^[0-9]{8}$",options:.regularExpression) == nil)
+            }
         }
+        .alert("确认运行命令？",isPresented:$confirming) {
+            Button("取消",role:.cancel) {}
+            Button("运行") {
+                guard state == "ready" else { return }
+                state = "running"
+                message = "运行中 · 最长 60 秒，关闭会断开终端"
+                output = ""
+                wire.send(["op":"run","mode":ssh ? "ssh":"local","target":ssh ? address : "","command":command])
+                wire.expectResponse(in:75)
+            }
+        } message: { Text(verbatim:destination+"\n\n"+command) }
         .onAppear { connect() }
         .onDisappear { wire.stop(); wire.onPacket = nil; wire.onDisconnect = nil }
-        .onChange(of:ssh) { _, _ in message = ""; output = "" }
+        .onChange(of:ssh) { _,_ in message = ""; output = "" }
+    }
+
+    private var terminalForm: some View {
+        VStack(alignment:.leading,spacing:10) {
+            MobileTabs(labels:[shell,"SSH"],selection:Binding(get:{ ssh ? 1 : 0 },set:{ ssh = $0 == 1 }))
+            Text(ssh ? "通过 \(host) 的 SSH 客户端连接" : host+"\n"+cwd)
+                .foregroundStyle(Color.muted).textSelection(.enabled)
+            if ssh {
+                TextField("主机别名或 user@host",text:$target)
+                    .padding(12).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
+            }
+            TextField("输入或粘贴命令",text:$command,axis:.vertical)
+                .font(.system(.body,design:.monospaced)).lineLimit(3...8)
+                .padding(12).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
+            if message.isEmpty {
+                Text(ssh ? "使用电脑上已信任、可免交互登录的主机。" : "每次启动新进程，命令不会发给 Codex。")
+                    .font(.system(size:13)).foregroundStyle(Color.muted)
+            }
+        }
+        .autocorrectionDisabled().textInputAutocapitalization(.never)
     }
 
     private func disconnect() {
@@ -359,18 +306,10 @@ private struct TerminalView: View {
     }
 }
 
-struct CopyActions: View {
-    let id: String
-    var body: some View {
-        Button("复制深度链接") { UIPasteboard.general.string = "codex://threads/"+id }
-        Button("复制会话 ID") { UIPasteboard.general.string = id }
-    }
-}
-
 struct SettingsView: View {
     @EnvironmentObject var remote: Remote
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("font") private var font = 16
+    @AppStorage("font") private var font = 14
     @AppStorage("notify") private var notify = true
     @AppStorage("sound") private var sound = true
     @State private var page = 0
@@ -397,79 +336,154 @@ struct SettingsView: View {
         } catch { update = "无法连接 GitHub，请稍后重试。" }
     }
 
+    private var paired: Bool { remote.pair != nil }
+    private var size: Int { min(20,max(12,font)) }
+    @State private var choosing = false
+
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("设置分类", selection: $page) {
-                    Text("聊天").tag(0)
-                    Text("通知").tag(1)
-                    Text("连接与更新").tag(2)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.top, 8)
-                TabView(selection: $page) {
-                    chatSettings.tag(0)
-                    notifications.tag(1)
-                    connectionSettings.tag(2)
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-            }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { dismiss() } }
-            .onAppear { if remote.connected && remote.choices.isEmpty { remote.send("models") } }
+        VStack(spacing:0) {
+            SheetHeader(title:"设置",close:"完成")
+            MobileTabs(labels:["聊天","通知",paired ? "连接与更新" : "更新"],selection:$page)
+                .padding(.horizontal,16).padding(.top,4).padding(.bottom,14)
+            TabView(selection:$page) {
+                chatSettings.tag(0)
+                notifications.tag(1)
+                connectionSettings.tag(2)
+            }.tabViewStyle(.page(indexDisplayMode:.never))
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .font(.system(size:CGFloat(max(14,size)))).foregroundStyle(Color.ink).tint(Color.action)
+        .presentationBackground(Color.panel).presentationCornerRadius(24)
+        .presentationDetents([.medium,.large]).presentationDragIndicator(.visible)
+        .onAppear { if remote.connected && remote.choices.isEmpty { remote.send("models") } }
+        .sheet(isPresented:$choosing) {
+            MobileSheet(title:"下一步预测",close:"取消") {
+                ChoiceRow(label:"关闭",selected:remote.predictor == "off") { remote.predictor = "off"; choosing = false }
+                ForEach(remote.choices.filter { $0.levels.contains("low") },id:\.rowID) { item in
+                    Divider()
+                    ChoiceRow(label:item.string("name"),selected:remote.predictor == item.rowID) {
+                        remote.predictor = item.rowID
+                        choosing = false
+                    }
+                }
+            }
+        }
     }
 
     private var chatSettings: some View {
-        Form {
-            Stepper("聊天字号  \(font)",value:$font,in:12...22)
-            Section {
-                Picker("下一步预测",selection:$remote.predictor) {
-                    Text("关闭").tag("off")
-                    ForEach(remote.choices.filter { ($0["levels"] as? [String] ?? []).contains("low") },id:\.rowID) { item in
-                        Text(item.string("name")).tag(item.rowID)
+        ScrollView {
+            VStack(spacing:13) {
+                VStack(spacing:0) {
+                    HStack {
+                        Text("字号")
+                        Text("\(size)").foregroundStyle(Color.muted)
+                        Spacer()
+                        Button("恢复默认") { font = 14 }.tint(Color.muted).frame(minHeight:44)
                     }
+                    HStack {
+                        Button("A") { font = max(12,size-1) }.font(.system(size:13))
+                            .frame(width:34,height:46).accessibilityLabel("减小字号")
+                        Slider(value:Binding(get:{ Double(size) },set:{ font = Int($0) }),in:12...20,step:1)
+                            .accessibilityLabel("字号").accessibilityValue("\(size)")
+                        Button("A") { font = min(20,size+1) }.font(.system(size:23))
+                            .frame(width:34,height:46).accessibilityLabel("增大字号")
+                    }.tint(Color.ink)
+                }.padding(.horizontal,16).padding(.vertical,2).background(Color.surface,in:RoundedRectangle(cornerRadius:16))
+                if paired {
+                    VStack(alignment:.leading,spacing:3) {
+                        if remote.predictionMode == "model" {
+                            Button { choosing = true } label: {
+                                HStack {
+                                    Text("下一步预测")
+                                    Spacer()
+                                    Text(predictionName).lineLimit(1).foregroundStyle(Color.muted)
+                                    Image(systemName:"chevron.right").font(.caption).foregroundStyle(Color.muted)
+                                }.frame(minHeight:48).contentShape(Rectangle())
+                            }.buttonStyle(.plain).disabled(remote.choices.isEmpty)
+                        } else {
+                            Toggle("下一步预测",isOn:$remote.automaticPredictions)
+                                .frame(minHeight:48).disabled(!["desktop","gateway"].contains(remote.predictionMode))
+                        }
+                        Text(predictionNote)
+                            .font(.system(size:CGFloat(max(13,size-1)))).lineSpacing(4)
+                            .foregroundStyle(Color.muted).padding(.bottom,11)
+                    }.padding(.horizontal,16).background(Color.surface,in:RoundedRectangle(cornerRadius:16))
                 }
-            } footer: { Text("使用低思考，每轮额外调用一次模型。箭头只填入草稿。") }
+            }.padding(.horizontal,16)
         }
     }
 
+    private var predictionNote: String {
+        switch remote.predictionMode {
+        case "desktop": return "只显示联动桌面已有的建议。点灰色箭头填入草稿。"
+        case "gateway": return "使用网关的官方预测配置，可能消耗额度。点灰色箭头填入草稿。"
+        case "model": return "每轮额外调用一次模型，使用低思考。点灰色箭头只填入草稿，不会发送。"
+        default:
+            if !remote.connected { return "请先连接电脑。" }
+            return remote.menu.isEmpty ? "正在读取预测设置…" : "请将电脑连接程序更新至 1.0.25 或更高版本。"
+        }
+    }
+
+    private var predictionName: String {
+        if remote.predictor == "off" { return "关闭" }
+        return remote.choices.first { $0.rowID == remote.predictor }?.string("name") ?? remote.predictor
+    }
+
     private var notifications: some View {
-        Form {
-            Section {
-                Toggle("完成与授权通知",isOn:$notify)
-                Toggle("通知提示音",isOn:$sound).disabled(!notify)
-                Button("系统通知设置") {
+        ScrollView {
+            VStack(spacing:0) {
+                Toggle("完成与授权通知",isOn:$notify).frame(minHeight:48)
+                    .onChange(of:notify) { _,enabled in
+                        if enabled { Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]) } }
+                    }
+                Divider()
+                Toggle("通知提示音",isOn:$sound).disabled(!notify).frame(minHeight:48)
+                Divider()
+                Button {
                     if let url = URL(string:UIApplication.openNotificationSettingsURLString) { UIApplication.shared.open(url) }
-                }
-            } footer: { Text("通知依赖与电脑的连接。iOS 挂起应用后，回到前台会同步最新进度。") }
+                } label: {
+                    HStack {
+                        Text("系统通知设置")
+                        Spacer()
+                        Image(systemName:"chevron.right").foregroundStyle(Color.muted)
+                    }.frame(minHeight:48).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                Text("iOS 挂起应用后，回到前台会同步最新进度。")
+                    .font(.system(size:13)).foregroundStyle(Color.muted)
+                    .frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,11)
+            }
+            .tint(Color(rgb:0x168af3)).padding(.horizontal,16)
+            .background(Color.surface,in:RoundedRectangle(cornerRadius:16)).padding(.horizontal,16)
         }
     }
 
     private var connectionSettings: some View {
-        Form {
-            Section("连接电脑") {
-                if remote.connected { LabeledContent("当前连接", value: remote.route) }
-                AddressButtons { dismiss() }
-            }
-            Section("应用更新") {
-                Button(checking ? "检查中…" : "从 GitHub 检查更新") {
-                    Task { await checkGitHub() }
-                }.disabled(checking)
-                if !update.isEmpty {
-                    Text(update).foregroundStyle(.secondary)
-                    Link("查看 GitHub 发布页", destination:releases)
+        ScrollView {
+            VStack(spacing:13) {
+                if paired {
+                    VStack(spacing:0) {
+                        LabeledContent("连接方式",value:remote.connected ? remote.route : "未连接").frame(minHeight:48)
+                        Divider()
+                        AddressButtons { dismiss() }
+                    }.padding(.horizontal,16).background(Color.surface,in:RoundedRectangle(cornerRadius:16))
                 }
-            }
-            Button("解除配对",role:.destructive) { removing = true }
-                .confirmationDialog("下次使用需要重新扫码",isPresented:$removing) {
-                    Button("解除配对",role:.destructive) { dismiss(); remote.forget() }
+                VStack(spacing:0) {
+                    LabeledContent("当前版本",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—")
+                        .frame(minHeight:48)
+                    Divider()
+                    Button(checking ? "检查中…" : "从 GitHub 检查更新") { Task { await checkGitHub() } }
+                        .frame(minHeight:48).disabled(checking)
+                    if !update.isEmpty {
+                        Text(update).font(.system(size:13)).foregroundStyle(Color.muted)
+                        Link("查看 GitHub 发布页",destination:releases).frame(minHeight:44)
+                    }
+                }.padding(.horizontal,16).background(Color.surface,in:RoundedRectangle(cornerRadius:16))
+                if paired {
+                    Button("解除配对",role:.destructive) { removing = true }.frame(minHeight:44)
+                        .confirmationDialog("下次使用需要重新扫码",isPresented:$removing) {
+                            Button("解除配对",role:.destructive) { dismiss(); remote.forget() }
+                        }
                 }
+            }.padding(.horizontal,16)
         }
     }
 }
@@ -484,25 +498,18 @@ private struct AddressButtons: View {
 
     var body: some View {
         Button("输入 IP 连接") { open = true }
-        .buttonStyle(.borderless)
-        .sheet(isPresented:$open, onDismiss:{ request.cancel() }) {
-            NavigationStack {
-                Form {
-                    Section {
-                        TextField("电脑的 IPv4 地址",text:$ip)
-                            .keyboardType(.decimalPad).disabled(request.busy)
-                    } footer: {
-                        Text("输入电脑连接窗口中的局域网或私人 VPN 地址。")
+            .frame(minHeight:48)
+            .sheet(isPresented:$open,onDismiss:{ request.cancel() }) {
+                MobileSheet(title:"输入 IP 连接",close:"取消") {
+                    TextField("电脑的局域网或 VPN 地址",text:$ip)
+                        .keyboardType(.decimalPad).disabled(request.busy)
+                        .padding(12).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
+                    if !request.code.isEmpty {
+                        Text("\(request.code.prefix(4))  \(request.code.dropFirst(4).prefix(4))  \(request.code.suffix(4))")
+                            .font(.title2.monospaced().bold()).frame(maxWidth:.infinity).padding(.top,12)
                     }
-                    if !request.message.isEmpty {
-                        Section {
-                            if !request.code.isEmpty {
-                                Text("\(request.code.prefix(4))  \(request.code.dropFirst(4).prefix(4))  \(request.code.suffix(4))")
-                                    .font(.title2.monospaced().bold())
-                            }
-                            Text(request.message)
-                        }
-                    }
+                    Text(request.message.isEmpty ? "输入电脑连接窗口中的 IPv4 地址。" : request.message)
+                        .foregroundStyle(Color.muted).padding(.vertical,12)
                     if !request.busy {
                         Button("请求配对") {
                             request.start(ip.trimmingCharacters(in:.whitespacesAndNewlines)) { value in
@@ -510,16 +517,13 @@ private struct AddressButtons: View {
                                 remote.pairWith(value)
                                 done()
                             }
-                        }.disabled(ip.isEmpty)
+                        }.buttonStyle(PrimaryAction()).disabled(ip.isEmpty)
                     } else if !request.code.isEmpty {
-                        Button("一致，同意配对") { request.confirm() }.disabled(request.confirmed)
+                        Button("一致，同意配对") { request.confirm() }
+                            .buttonStyle(PrimaryAction()).disabled(request.confirmed)
                     }
                 }
-                .navigationTitle("输入 IP 连接")
-                .toolbar { Button("取消") { request.cancel(); open = false } }
-                .onChange(of:phase) { _, next in if next == .background { request.cancel(); open = false } }
+                .onChange(of:phase) { _,next in if next == .background { request.cancel(); open = false } }
             }
-            .presentationDetents([.medium,.large])
-        }
     }
 }

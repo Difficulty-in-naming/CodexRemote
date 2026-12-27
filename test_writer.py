@@ -56,7 +56,7 @@ async def linked_turn(bridge, tid, request):
             await asyncio.sleep(.02)
         bridge.last = 0
         row = bridge.refresh()[tid]
-        assert row["canSteer"] and not row["mine"] and row["turn"] == turn
+        assert row["canSteer"] and not row["mine"] and row["turn"] == turn and not row["mobileStarted"]
         first = (await request("send", "later"))["queuedId"]
         key = (await request("send", "send this now"))["queuedId"]
         assert (await request("sendNow", key=key, turn="stale"))["type"] == "error"
@@ -68,6 +68,8 @@ async def linked_turn(bridge, tid, request):
         await call("turn/interrupt", threadId=tid, turnId=turn)
     await session
     assert bridge.codex.desktop is None
+    row = bridge.db.catalog({})[tid]
+    assert row["turn"] == turn and not row["mobileStarted"]  # Steering doesn't change who started it.
 
 
 async def check(home):
@@ -108,7 +110,8 @@ async def check(home):
             while tid in server.running:
                 await asyncio.sleep(.05)
         assert [t["user"] for t in bridge.db.page(tid)["turns"]].count([text]) == 1
-        assert set(bridge.db.catalog({})) == {tid}
+        chats = bridge.db.catalog({})
+        assert set(chats) == {tid} and chats[tid]["mobileStarted"]
 
     try:
         phone.write(line(dict(op="open", id=tid)))
@@ -117,7 +120,28 @@ async def check(home):
         while tid in owner.running:
             await asyncio.sleep(.05)
         assert bridge.db.latest(tid)["status"] == "completed"
-        menu=await bridge.codex.picker(bridge.db,tid)
+        assert not bridge.db.catalog({})[tid]["mobileStarted"]
+        bridge.last = 0
+        turn = bridge.refresh()[tid]["turn"]
+        phone.write(line(dict(op="models", id=tid)))
+        while (menu := json.loads(await client.readline()))["type"] != "models":
+            assert menu["type"] != "error", menu
+        assert menu["predictionMode"] == "desktop"
+        low = next(m["id"] for m in menu["choices"] if "low" in m["levels"])
+        phone.write(line(dict(op="predict", id=tid, turn=turn, model=low)))
+        phone.write(line(dict(op="predict", id=tid, turn=turn, mode="gateway")))
+        phone.write(line(dict(op="predict", id=tid, turn=turn, mode="desktop")))
+        bridge.codex.observe_prediction(dict(method="thread/prediction/updated",
+                params=dict(threadId=tid, sourceTurnId=turn, result=dict(type="completed", text="哪一项失败了？"))))
+        while (packet := json.loads(await client.readline()))["type"] != "prediction":
+            assert packet["type"] in ("page", "list", "usage"), packet
+        assert packet == dict(type="prediction", id=tid, turn=turn, mode="desktop", text="哪一项失败了？"), packet
+        assert not bridge.predictions and not bridge.codex.samples
+        bridge.codex.observe_prediction(dict(method="account/updated"))
+        while (updated := json.loads(await client.readline()))["type"] != "models":
+            assert updated["type"] in ("page", "list", "usage"), updated
+        assert updated["predictionMode"] == "desktop"
+        print("Desktop: relayed one native suggestion, rejected legacy and forced paid samples")
         alternative=next(m for m in menu["choices"] if m["id"]!=info["model"] and "high" in m["levels"])
         selected=dict(model=alternative["id"],effort="high")
         assert (await request("send","invalid",selection=dict(selected,effort="not-an-effort")))["type"]=="error"
@@ -166,6 +190,7 @@ async def check(home):
         assert tid not in bridge.codex.followups
         await bridge.codex.call("turn/interrupt", threadId=tid, turnId=turn)
         await wait_unloaded(bridge.codex, tid)
+        assert bridge.db.catalog({})[tid]["mobileStarted"]
         await bridge.codex.call("thread/resume", threadId=tid, excludeTurns=True)
         await shell(bridge.codex, "Start-Sleep -Milliseconds 900")
         assert (await request("send", "during mobile turn"))["queuedId"]

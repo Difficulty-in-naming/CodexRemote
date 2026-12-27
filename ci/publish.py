@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(dir=os.environ["CI_ROOT"]) as tmp:
         sys.exit("Signing checkout mismatch")
     # Keep the runtime dependencies local to the verified signing workspace.
     deps = Path(tmp) / "deps"
-    runtime = [row for row in Path("ci/requirements.txt").read_text().splitlines() if row.startswith(("pillow==","websockets=="))]
+    runtime = [row for row in Path("ci/requirements.txt").read_text().splitlines() if row.startswith(("pillow==","websockets==","av=="))]
     run("python", "-m", "pip", "install", "--only-binary=:all:", "--target", str(deps), *runtime)
     os.environ["PYTHONPATH"] = str(deps)
     run("python", "test_connection.py")

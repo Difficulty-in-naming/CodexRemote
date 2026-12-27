@@ -30,6 +30,7 @@ final class NativeUi extends Views {
     final ChatMedia media;
     WebPage browser;
     Terminal terminal;
+    GamePlay game;
     final Composer composer;
     final QuestionCard questions;
     private JSONObject waiting=new JSONObject();
@@ -179,6 +180,13 @@ final class NativeUi extends Views {
         space(title,3);
         title.addView(group);
         flex(top,title);
+        top.addView(tool(R.drawable.ic_game,"Unity 试玩",()->{
+            if (!connected || current.isEmpty()) { toast("请先连接电脑并打开 Unity 项目会话"); return; }
+            if (game==null) {
+                game=new GamePlay(this);
+                game.show();
+            }
+        }));
         top.addView(tool(R.drawable.ic_term,"远程终端",this::terminal));
         top.addView(tool(R.drawable.ic_gear,"设置",settings::show));
         more=tool(R.drawable.ic_more,"会话操作",()->actions(current));
@@ -242,6 +250,7 @@ final class NativeUi extends Views {
     }
 
     void activate(String target) {
+        if (game!=null && !target.isEmpty()) game.dismiss();
         if (browser!=null) {
             if (!target.isEmpty()) browser.dispose();
             else browser.web.onResume();
@@ -260,6 +269,7 @@ final class NativeUi extends Views {
     }
 
     void pause() {
+        if (game!=null) game.dismiss();
         if (browser!=null) browser.web.onPause();
         removeCallbacks(adapter.clock);
         media.pause();

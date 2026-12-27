@@ -7,7 +7,21 @@ extension Dictionary where Key == String, Value == Any {
     func objects(_ key: String) -> [Packet] { self[key] as? [Packet] ?? [] }
     func integer(_ key: String) -> Int { self[key] as? Int ?? 0 }
     var rowID: String { string("id") }
+    var levels: [String] {
+        var values = self["levels"] as? [String] ?? []
+        if self["auto"] as? Bool == true && !values.contains("auto") { values.insert("auto",at:0) }
+        return values
+    }
     var running: Bool { string("status") == "inProgress" }
+}
+
+struct PlayNote: Codable, Equatable, Identifiable {
+    let path: String
+    let info: String
+    let number: Int
+    var text: String
+    var id: String { "\(path)#\(number)" }
+    var title: String { number == 0 ? "试玩截图" : "标签 \(number)" }
 }
 
 @MainActor final class Remote: ObservableObject {
@@ -18,6 +32,10 @@ extension Dictionary where Key == String, Value == Any {
     @Published private(set) var current = ""
     @Published private(set) var project = ""
     @Published private(set) var queued: [Packet] = []
+    @Published private(set) var prompt: Packet?
+    @Published private(set) var pendingQuestions = Set<String>()
+    @Published private(set) var answering = false
+    @Published private(set) var queueActions = false
     @Published private(set) var approval: Packet?
     @Published private(set) var live: Packet?
     @Published private(set) var more = false
@@ -32,6 +50,14 @@ extension Dictionary where Key == String, Value == Any {
     @Published var error = ""
     @Published var conflict = ""
     @Published var document: Document?
+    @Published var notes: [PlayNote] = [] {
+        didSet {
+            if !draftID.isEmpty && !restoring {
+                defaults.set(notes.isEmpty ? nil : try? JSONEncoder().encode(notes),forKey:key("notes",draftID))
+            }
+            predict()
+        }
+    }
     @Published var draft = "" {
         didSet {
             if !draftID.isEmpty && !restoring { defaults.set(draft, forKey: key("draft",draftID)) }
@@ -41,6 +67,12 @@ extension Dictionary where Key == String, Value == Any {
     @Published var predictor = "gpt-6.3-astra" {
         didSet {
             if pair != nil { defaults.set(predictor, forKey: key("predictor")) }
+            predict()
+        }
+    }
+    @Published var automaticPredictions = true {
+        didSet {
+            if pair != nil { defaults.set(automaticPredictions, forKey: key("automaticPredictions")) }
             predict()
         }
     }
@@ -60,8 +92,18 @@ extension Dictionary where Key == String, Value == Any {
     private var pending = ""
     private var ticket = ""
     private var prediction = ""
+    // A desktop-owned chat can acknowledge a send before its next turn appears in history.
+    private struct Start {
+        let previous: String
+        let text: String
+        let at = Date().timeIntervalSince1970
+        var queuedID = ""
+    }
+    @Published private var starts: [String:Start] = [:]
     private var sentKey = ""
     private var sentText = ""
+    private var sentMessage = ""
+    private var sentNotes: [PlayNote] = []
     private var sentModel: [String: String] = [:]
     private var revision = -1
     private var retry: Task<Void, Never>?
@@ -71,14 +113,44 @@ extension Dictionary where Key == String, Value == Any {
     var inChat: Bool { !current.isEmpty || !project.isEmpty }
     var chat: Packet { rows.first { $0.rowID == current } ?? [:] }
     var choices: [Packet] { menu.objects("choices") }
-    var model: String { selection["model"] ?? chat["model"] as? String ?? menu.string("model") }
-    var effort: String { selection["effort"] ?? chat["effort"] as? String ?? menu.string("effort") }
+    var predictionMode: String { connected ? menu.string("predictionMode") : "" }
+    private func setting(_ field: String) -> String {
+        if let value = selection[field], !value.isEmpty { return value }
+        let value = chat.string(field)
+        return value.isEmpty ? menu.string(field) : value
+    }
+    var model: String { setting("model") }
+    var effort: String { setting("effort") }
+    var projectName: String {
+        if !current.isEmpty { return chat.string("group") }
+        return rows.first { $0.string("project") == project }?.string("group") ?? "未归入项目"
+    }
+    func thinking(_ row: Packet) -> Bool { row.running || starts[row.rowID] != nil }
+    func activityTime(_ row: Packet) -> Double {
+        max(Double(row.integer("at")),starts[row.rowID]?.at ?? 0)
+    }
+    var recentRows: [Packet] {
+        starts.isEmpty ? rows : rows.sorted { activityTime($0) > activityTime($1) }
+    }
+    var outgoing: String {
+        guard connected, !chat.running, turns.last?.running != true else { return "" }
+        return queued.first?.string("text") ?? starts[draftID]?.text ?? ""
+    }
+    var hasOtherUnread: Bool {
+        rows.contains { $0.rowID != current && unread.contains($0.rowID) && !thinking($0) }
+    }
+    var expandedProjects: Set<String>? {
+        get { defaults.stringArray(forKey:key("expanded")).map { Set($0) } }
+        set { defaults.set(newValue.map { Array($0) },forKey:key("expanded")) }
+    }
+
     var draftID: String { current.isEmpty && !project.isEmpty ? "new:"+project : current }
 
     init() {
         wire.onPacket = { [weak self] packet in self?.receive(packet) }
         wire.onDisconnect = { [weak self] message in self?.disconnected(message) }
         predictor = defaults.string(forKey: key("predictor")) ?? "gpt-6.3-astra"
+        automaticPredictions = defaults.object(forKey:key("automaticPredictions")) as? Bool ?? (predictor != "off")
     }
     private func key(_ group: String, _ id: String = "") -> String {
         "\(pair?.scope ?? ""):\(group):\(id)"
@@ -98,9 +170,12 @@ extension Dictionary where Key == String, Value == Any {
             rows = []
             reset("", "")
         }
+        starts.removeAll()
+        pendingQuestions.removeAll()
         pair = value
         active = false
         predictor = defaults.string(forKey: key("predictor")) ?? "gpt-6.3-astra"
+        automaticPredictions = defaults.object(forKey:key("automaticPredictions")) as? Bool ?? (predictor != "off")
         resume()
     }
 
@@ -109,6 +184,8 @@ extension Dictionary where Key == String, Value == Any {
         retry?.cancel()
         wire.stop()
         status = "正在连接电脑…"
+        starts.removeAll()
+        pendingQuestions.removeAll()
         pair = nil
         rows = []
         unread = []
@@ -142,6 +219,9 @@ extension Dictionary where Key == String, Value == Any {
 
     private func disconnected(_ message: String) {
         status = message
+        starts.removeAll()
+        answering = false
+        conflict = ""
         menu = [:]
         queueKey = ""
         if waiting { error = "连接中断，请核对记录后再发送" }
@@ -181,6 +261,9 @@ extension Dictionary where Key == String, Value == Any {
         menu = [:]
         usage = [:]
         approval = nil
+        prompt = nil
+        answering = false
+        conflict = ""
         live = nil
         revision = -1
         queueKey = ""
@@ -192,12 +275,14 @@ extension Dictionary where Key == String, Value == Any {
         prediction = ""
         selection = defaults.dictionary(forKey: key("pick",draftID)) as? [String:String] ?? [:]
         restoring = true
+        notes = savedNotes(draftID)
         draft = defaults.string(forKey: key("draft",draftID)) ?? ""
         restoring = false
     }
 
     func open(_ id: String, project: String = "") {
         pending = ""
+        if !id.isEmpty && current == id { return }
         reset(id,project)
         unread.remove(id)
         defaults.removeObject(forKey: key("dot",id))
@@ -220,12 +305,39 @@ extension Dictionary where Key == String, Value == Any {
         defaults.set(selection,forKey:key("pick",draftID))
     }
 
+    private func savedNotes(_ id: String) -> [PlayNote] {
+        guard let data = defaults.data(forKey:key("notes",id)) else { return [] }
+        return (try? JSONDecoder().decode([PlayNote].self,from:data)) ?? []
+    }
+
+    private var composed: String {
+        var result = draft
+        var previous = ""
+        for note in notes {
+            if note.path != previous {
+                result += "\n\(note.info)\n![试玩截图](\(note.path))"
+                previous = note.path
+            }
+            if note.number > 0 {
+                result += "\n\(note.title)：" + (note.text.isEmpty ? "见图中标记" : note.text)
+            } else if !note.text.isEmpty { result += "\n" + note.text }
+        }
+        return result.trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+
     func submit(_ op: String = "send", inherit: Bool = false) {
-        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = composed
         guard connected, !waiting, !value.isEmpty, inChat else { return }
+        guard value.unicodeScalars.count <= 16000 else { error = "请输入 1 至 16000 个字符。"; return }
+        if !chat.running && queued.isEmpty && op == "send" {
+            starts[draftID] = Start(previous:chat.string("turn"),text:value)
+        }
+        follow(true)
         waiting = true
         sentKey = draftID
         sentText = draft
+        sentNotes = notes
+        sentMessage = value
         sentModel = inherit ? [:] : selection
         var packet: Packet = ["text":value, "project":project.isEmpty ? "-" : project]
         if !sentModel.isEmpty { packet["selection"] = sentModel }
@@ -238,6 +350,13 @@ extension Dictionary where Key == String, Value == Any {
         send(now ? "sendNow" : "withdraw",["key":id, "turn":chat.string("turn")])
     }
 
+    func answer(_ key: String, values: [Any]) {
+        guard connected, !answering, let prompt, prompt.string("key") == key,
+              values.count == prompt.objects("questions").count else { return }
+        answering = true
+        send("answer",["key":key,"turn":prompt.string("turn"),"answers":values])
+    }
+
     func preview(_ key: String) {
         guard connected, key.range(of: #"^#doc-\d{1,18}-\d{1,9}$"#,options:.regularExpression) != nil else { return }
         requestedDocument = key
@@ -245,33 +364,38 @@ extension Dictionary where Key == String, Value == Any {
     }
 
     func acceptSuggestion() {
-        guard draft.isEmpty && !suggested.isEmpty else { return }
+        guard draft.isEmpty && notes.isEmpty && !suggested.isEmpty else { return }
         prediction = ""
         draft = suggested
     }
 
     private func predict() {
-        guard active, connected, draft.isEmpty, !waiting, queued.isEmpty,
-              predictor != "off", let turn = turns.last, turn.rowID == chat.string("turn"),
+        let mode = predictionMode
+        let manual = mode == "model"
+        let enabled = manual ? predictor != "off" && choices.contains {
+            $0.rowID == predictor && $0.levels.contains("low")
+        } : (mode == "desktop" || mode == "gateway") && automaticPredictions
+        guard active, connected, draft.isEmpty, notes.isEmpty, !waiting, starts[current] == nil, queued.isEmpty,
+              enabled, let turn = turns.last, turn.rowID == chat.string("turn"),
               turn.string("status") == "completed", chat.string("status") == "completed",
-              !turn.string("answer").isEmpty, choices.contains(where: {
-                  $0.rowID == predictor && ($0["levels"] as? [String] ?? []).contains("low")
-              }) else { suggested = ""; return }
-        let id = current+":"+turn.rowID+":"+predictor
+              !turn.string("answer").isEmpty else { suggested = ""; return }
+        let id = "\(current):\(turn.rowID):\(mode):\(manual ? predictor : "")"
         if ticket != id {
             ticket = id
             prediction = ""
-            send("predict",["model":predictor,"turn":turn.rowID])
+            var request: Packet = ["mode":mode, "turn":turn.rowID]
+            if manual { request["model"] = predictor }
+            send("predict",request)
         }
         suggested = prediction
     }
 
-    private func notify(_ row: Packet, approval: Bool) {
+    private func notify(_ row: Packet, _ suffix: String, soundOnly: Bool = false) {
         guard defaults.object(forKey:"notify") as? Bool != false else { return }
         let notice = UNMutableNotificationContent()
-        notice.title = row.string("group") + (approval ? " · 等待授权" : " · 已完成")
+        notice.title = row.string("group") + " · " + suffix
         notice.body = row.string("name")
-        notice.userInfo = ["thread":row.rowID]
+        notice.userInfo = ["thread":row.rowID, "soundOnly":soundOnly]
         if defaults.object(forKey:"sound") as? Bool != false { notice.sound = .default }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:row.rowID,content:notice,trigger:nil))
     }
@@ -281,14 +405,17 @@ extension Dictionary where Key == String, Value == Any {
         let before = defaults.string(forKey:key("last",id))
         let state = turn + ":" + (event ? "completed" : row.string("status"))
         let dot = key("dot",id)
-        let read = row["desktopRead"] as? Bool == true || (active && id == current)
+        let open = active && id == current
+        let read = row["desktopRead"] as? Bool == true || open
         if read && defaults.string(forKey:dot) == turn { defaults.removeObject(forKey:dot) }
         if before != state {
             defaults.set(state,forKey:key("last",id))
-            let done = event || (before != nil && row.string("status") == "completed")
-            if !(active && id == current) && (done || (before == nil && row["unread"] as? Bool == true)) {
-                if !read { defaults.set(turn,forKey:dot) }
-                if done { notify(row,approval:false) }
+            let done = !turn.isEmpty && (event || (before != nil && row.string("status") == "completed"))
+            if !read && (done || (before == nil && row["unread"] as? Bool == true)) {
+                defaults.set(turn,forKey:dot)
+            }
+            if done, row["mobileStarted"] as? Bool == true, !open || defaults.object(forKey:"sound") as? Bool != false {
+                notify(row,"已完成",soundOnly:open)
             }
         }
         if !turn.isEmpty && defaults.string(forKey:dot) == turn { unread.insert(id) }
@@ -301,14 +428,25 @@ extension Dictionary where Key == String, Value == Any {
             status = ""
             delay = 1
             compact = msg["compact"] as? Bool == true
+            queueActions = msg["queueActions"] as? Bool == true
         }
         var byID: [String:Packet] = Dictionary(uniqueKeysWithValues:(initial ? [] : rows).map { ($0.rowID,$0) })
-        for id in msg["removed"] as? [String] ?? [] { byID[id] = nil }
+        for id in msg["removed"] as? [String] ?? [] {
+            byID[id] = nil
+            starts[id] = nil
+            unread.remove(id)
+        }
         for row in msg.objects("rows") {
             track(row)
+            if let start = starts[row.rowID] {
+                let accepted = row.running ? Double(row.integer("at")) > start.at : row.string("turn") != start.previous
+                if accepted { starts[row.rowID] = nil }
+            }
             byID[row.rowID] = row
         }
-        rows = byID.values.sorted { $0.integer("at") > $1.integer("at") }
+        rows = byID.values.sorted {
+            $0.integer("at") == $1.integer("at") ? $0.rowID < $1.rowID : $0.integer("at") > $1.integer("at")
+        }
         if byID[pending] != nil { open(pending); return }
         if !current.isEmpty && byID[current] == nil && !waiting { open(""); error = "聊天已归档或不可用"; return }
         if initial && inChat {
@@ -317,12 +455,23 @@ extension Dictionary where Key == String, Value == Any {
         }
     }
 
+    private func updateQueue(_ items: [Packet]) {
+        queued = items
+        guard !chat.running else { return }
+        if let item = items.first {
+            if starts[current]?.queuedID == item.rowID { return }
+            starts[current] = Start(previous:chat.string("turn"),text:item.string("text"),queuedID:item.rowID)
+        } else if let start = starts[current], !start.queuedID.isEmpty {
+            starts[current] = nil
+        }
+    }
+
     private func page(_ msg: Packet, older: Bool) {
         let incoming = msg.objects("turns")
         if !older {
             revision = msg.integer("revision")
             live = msg["live"] as? Packet
-            queued = msg.objects("queue")
+            updateQueue(msg.objects("queue"))
             approval = msg["approval"] as? Packet
             if incoming.count >= 12 && (incoming.first?.integer("seq") ?? 0) > (turns.last?.integer("seq") ?? 0) { turns = [] }
         }
@@ -352,7 +501,7 @@ extension Dictionary where Key == String, Value == Any {
         }
         if let text = m["answerAppend"] as? String { t["answer"] = t.string("answer")+text }
         if m["approval"] != nil { approval = m["approval"] as? Packet }
-        if m["queue"] != nil { queued = m.objects("queue") }
+        if m["queue"] != nil { updateQueue(m.objects("queue")) }
         if m["live"] != nil { live = m["live"] as? Packet }
         if let text = m["liveAppend"] as? String, var part = live {
             part["text"] = part.string("text")+text
@@ -381,14 +530,21 @@ extension Dictionary where Key == String, Value == Any {
         case "ping": return
         case "list","rows": catalog(m)
         case "completed": track(m,event:true)
-        case "approval": notify(m,approval:true)
+        case "approval": notify(m,"等待授权")
+        case "questionNotice": notify(m,"有问题待回答")
+        case "questions":
+            pendingQuestions = Set((m["pending"] as? [String:String] ?? [:]).keys)
+            if current == id {
+                let next = m["prompt"] as? Packet
+                if prompt?.string("key") != next?.string("key") { answering = false }
+                prompt = next
+            }
         case "models" where current == id:
             menu = m
             if let model = selection["model"] {
                 let item = choices.first { $0.rowID == model }
-                let levels = item?["levels"] as? [String] ?? []
-                let auto = selection["effort"] == "auto" && item?["auto"] as? Bool == true
-                if item == nil || (!levels.isEmpty && !levels.contains(selection["effort"] ?? "") && !auto) {
+                let levels = item?.levels ?? []
+                if item == nil || (!levels.isEmpty && !levels.contains(selection["effort"] ?? "")) {
                     select("","")
                     error = "之前选择的模型或思考深度已不可用，已改为跟随 Codex。"
                 }
@@ -401,7 +557,7 @@ extension Dictionary where Key == String, Value == Any {
             if let reason = m["error"] as? String { error = reason }
             else { document = Document(id:requestedDocument,title:m.string("name"),content:m.string("text")) }
         case "prediction" where current == id:
-            if ticket == id+":"+m.string("turn")+":"+m.string("model") {
+            if ticket == "\(id):\(m.string("turn")):\(m.string("mode")):\(m.string("model"))" {
                 prediction = m.string("text")
                 if let reason = m["error"] as? String { error = reason }
             }
@@ -410,26 +566,48 @@ extension Dictionary where Key == String, Value == Any {
             waiting = false
             if sentKey == draftID && sentText == draft { draft = "" }
             if defaults.string(forKey:key("draft",sentKey)) == sentText { defaults.removeObject(forKey:key("draft",sentKey)) }
-            if let key = m["queuedId"] as? String, current == id { queued.append(["id":key,"text":sentText]) }
-            if id != m.string("origin") && sentKey == draftID {
+            if !sentNotes.isEmpty && savedNotes(sentKey) == sentNotes {
+                defaults.removeObject(forKey:key("notes",sentKey))
+                if sentKey == draftID { notes = [] }
+            }
+            let text = sentMessage
+            if id != m.string("origin") {
+                if m.string("origin").isEmpty {
+                    starts[sentKey] = nil
+                    defaults.removeObject(forKey:key("pick",sentKey))
+                }
+                starts[id] = Start(previous:"",text:text)
                 defaults.set(sentModel,forKey:key("pick",id))
-                go(id)
+                if sentKey == draftID { go(id) }
+            }
+            if let key = m["queuedId"] as? String {
+                starts[id]?.queuedID = key
+                if current == id && !queued.contains(where:{ $0.rowID == key }) {
+                    queued.append(["id":key,"text":text])
+                }
             }
         case "withdrawn","steered":
+            if let start = starts[id], !start.queuedID.isEmpty && start.queuedID == m.string("key") { starts[id] = nil }
             guard current == id else { return }
             queueKey = ""
             if type == "withdrawn", draft.isEmpty, let item = queued.first(where: { $0.rowID == m.string("key") }) {
                 draft = item.string("text")
             }
-            queued.removeAll { $0.rowID == m.string("key") }
+            updateQueue(queued.filter { $0.rowID != m.string("key") })
         case "error":
             let op = m.string("op")
-            if op == "send" || op == "forkSend" { waiting = false }
+            if op == "send" || op == "forkSend" {
+                if waiting && op == "send" && starts[sentKey]?.text == sentMessage {
+                    starts[sentKey] = nil
+                }
+                waiting = false
+            }
+            if op == "answer" && current == id { answering = false }
             if op == "withdraw" || op == "sendNow" { queueKey = "" }
-            if m.string("code") == "unconfirmed", let item = queued.first(where: { $0.rowID == m.string("key") }) {
+            if current == id, m.string("code") == "unconfirmed", let item = queued.first(where: { $0.rowID == m.string("key") }) {
                 draft += (draft.isEmpty ? "" : "\n")+item.string("text")
             }
-            if ["settingsBusy","writerBusy"].contains(m.string("code")) && sentKey == draftID && draft == sentText {
+            if ["settingsBusy","writerBusy"].contains(m.string("code")) && sentKey == draftID && draft == sentText && notes == sentNotes {
                 conflict = m.string("code")
             } else { error = m.string("message") }
         default: return

@@ -213,6 +213,7 @@ struct Pairing {
     private var searchOffset = 0
     private var deadline: Task<Void, Never>?
     var onPacket: ((Packet) -> Void)?
+    var onStream: ((Data) -> Void)?
     var pairingOnly = false
     var onDisconnect: ((String) -> Void)?
     private var candidates: [NWConnection] = []
@@ -311,8 +312,8 @@ struct Pairing {
         socket = peer
         pending.removeAll()
         searchOffset = 0
-        expectResponse(in: 15)
-        send(initial ?? ["token": pair.token, "compact": true, "media": true, "routes": true])
+        expectResponse(in: onStream == nil ? 15 : 65)
+        send(initial ?? ["token": pair.token, "compact": true, "media": true, "questions": true, "routes": true])
         initial = nil
         read(peer)
     }
@@ -401,10 +402,11 @@ struct Pairing {
         onDisconnect?("电脑未连接，正在重试…")
     }
 
-    func send(_ object: Packet) {
+    func send(_ object: Packet, payload: Data? = nil) {
         guard let connection = socket, var data = try? JSONSerialization.data(withJSONObject: object) else { return }
         lastSend = Date()
         data.append(10)
+        if let payload { data.append(payload) }
         connection.send(content: data, completion: .contentProcessed { [weak self, weak connection] error in
             if error != nil {
                 Task { @MainActor in
@@ -418,7 +420,11 @@ struct Pairing {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self, weak connection] data, _, ended, error in
             Task { @MainActor in
                 guard let self, let connection, self.socket === connection else { return }
-                if let data {
+                if let data, let stream = self.onStream {
+                    self.deadline?.cancel()
+                    stream(data)
+                    guard self.socket === connection else { return }
+                } else if let data {
                     self.pending.append(data)
                     if self.pairingOnly && self.pending.count > 512 { self.failed(); return }
                     while let end = self.pending.dropFirst(self.searchOffset).firstIndex(of: 10) {

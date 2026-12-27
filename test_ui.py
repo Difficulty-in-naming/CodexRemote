@@ -1,4 +1,4 @@
-"""Check the preview APK and, with a device serial, its foreground Android conversation."""
+"""Check shared native UI contracts, the preview APK and optionally its foreground conversation."""
 import re
 import subprocess
 import sys
@@ -14,10 +14,22 @@ apk = root.parent/"build"/f"CodexRemote-{version}-preview.apk"
 with ZipFile(apk) as z:
     assert not any(p.endswith((".html", ".js", ".css")) for p in z.namelist())
     dex = b"".join(z.read(p) for p in z.namelist() if p.endswith(".dex"))
-    assert all(label.encode() in dex for label in ("最近", "按项目", "加载更多", "立即发送", "canSteer", "sendNow"))
+    ios = root/"ios/CodexRemote"
+    swift = "\n".join(path.read_text(encoding="utf-8") for path in ios.glob("*.swift"))
+    for label in ("最近", "按项目", "加载更多", "正在思考", "立即发送", "canSteer", "sendNow",
+                  "有问题待回答", "全部跳过", "answers", "questionNotice", "mobileStarted", "远程终端", "连接与更新",
+                  "正在检查 Unity…", "显示工具栏", "收起工具栏", "截图标注", "撤销", "放入草稿",
+                  "暂存继续", "暂存", "这里想怎么改？", "轻点放标签，点标签写说明，拖动涂鸦",
+                  "恢复默认", "下一步预测", "复制深度链接", "填入预测，不发送", "从 GitHub 检查更新"):
+        assert label.encode() in dex and label in swift, label
+    java = (root/"android/java/NativeUi.java").read_text(encoding="utf-8")
+    assert re.search(r"PAGE_SIZE\s*=\s*20\b", java) and re.search(r"pageSize\s*=\s*20\b", swift)
+    assert re.search(r'"questions"\s*:\s*true', (ios/"Connection.swift").read_text(encoding="utf-8"))
+    assert 'case "questions"' in swift and 'send("answer"' in swift
+    assert "UIDocumentPickerViewController" in swift and "SFSafariViewController" in swift
     assert "正在思考".encode() in dex and "电脑端已排队".encode() not in dex
     assert b"Landroid/webkit/WebView;" in dex
-    for screen in ["NativeUi", "Composer", "Transcript", "Markup", "Preferences", "Views$Sheet", "QuestionCard", "WebPage", "Relay", "Terminal"]:
+    for screen in ["NativeUi", "Composer", "PlayNotes", "Transcript", "Markup", "Preferences", "Views$Sheet", "QuestionCard", "WebPage", "Relay", "Terminal"]:
         assert ("L"+package.replace(".", "/")+"/"+screen+";").encode() in dex
     for resource in ("res/anim/sheet_in.xml", "res/anim/sheet_out.xml", "res/drawable/ic_folder.xml",
                      "res/drawable/ic_fill.xml", "res/drawable/ic_term.xml", "assets/commonmark.txt"):
