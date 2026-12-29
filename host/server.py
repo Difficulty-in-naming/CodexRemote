@@ -22,7 +22,7 @@ from updates import update_package
 from usage import Usage
 
 
-VERSION = "1.0.31"
+VERSION = "1.0.32"
 HEARTBEAT = 300
 GATEWAY_PROMPT = 'Codex++/composer_predictions/v1: untranslated. Return only {"gateway_prediction":"unavailable"}.'
 
@@ -130,7 +130,8 @@ class Codex:
         self.account_revision = object()
         self.seq = 0
         self.running = {}
-        self.followups = {}
+        self.releases = {}
+        self.first_input = {}
         self.preview = {}
         self.approvals = {}
         self.questions = {}
@@ -158,6 +159,8 @@ class Codex:
     async def connect(self):
         if self.proc:
             return
+        if self.socket:
+            raise ValueError("桌面联动已断开，请重新连接。")
         # Unsubscribing normally keeps a writer alive. Release it for Desktop after each turn.
         await self.spawn("-c", "thread_unload_delay_secs=0")
         self.reader = asyncio.create_task(self.listen())
@@ -171,6 +174,35 @@ class Codex:
     def unsubscribe(self, tid):
         self.seq += 1
         self.write(dict(id=self.seq, method="thread/unsubscribe", params=dict(threadId=tid)))
+
+    def owner(self, tid):
+        return self if tid in self.running or not self.desktop else self.desktop
+
+    def steer_target(self, tid, turn):
+        owner = self.owner(tid)
+        if tid not in owner.running:
+            raise ValueError("当前任务未联动或已结束，请查看原聊天。")
+        if not turn or owner.running[tid] != turn:
+            raise ValueError("当前任务已变化，请查看原聊天。")
+        return owner
+
+    async def release_idle(self, tid):
+        # A native dequeue precedes turn/started. Let the notification burst settle first.
+        await asyncio.sleep(.25)
+        async with self.lock:
+            if not self.proc or tid in self.running:
+                return
+            try:
+                pending = await self.call("thread/queue/list", threadId=tid, limit=1)
+                if pending["data"]:
+                    return
+            except (ValueError, TimeoutError, OSError):
+                if not self.proc:
+                    return
+            if tid not in self.running:
+                self.releases.pop(tid, None)
+                self.interactive.discard(tid)
+                self.unsubscribe(tid)
 
     async def call(self, method, **params):
         self.seq += 1
@@ -194,6 +226,8 @@ class Codex:
                 questions=questions, blocking=p.get("isBlocking", True))
 
     def resolve(self, tid, seq):
+        if self.approvals.get(tid, {}).get("key") == seq:
+            del self.approvals[tid]
         pending = self.questions.get(tid)
         if pending:
             pending.pop(seq, None)
@@ -224,7 +258,7 @@ class Codex:
         self.resolve(tid, seq)
 
     def remember(self, tid, turn, text):
-        if not isinstance(tid, str) or not tid or not isinstance(turn, str) or not turn:
+        if not text or not isinstance(tid, str) or not tid or not isinstance(turn, str) or not turn:
             return
         self.suggestions[tid, turn] = text
         if len(self.suggestions) > 32:
@@ -253,17 +287,15 @@ class Codex:
                 msg = json.loads(buf)
                 method, p, seq = msg.get("method"), msg.get("params") or {}, msg.get("id")
                 self.observe_prediction(msg)
+                tid = p.get("threadId")
                 if self.socket and (method or seq not in self.pending):
-                    # Desktop owns initialization, approvals, and all its own RPC responses.
                     if status and isinstance(msg.get("result"), dict) and "userAgent" in msg["result"]:
                         status("桌面已联动")
                         status = None
-                    elif method == "turn/started":
-                        self.running[p["threadId"]] = p["turn"]["id"]
-                    elif method == "turn/completed":
-                        self.running.pop(p["threadId"], None)
                     await self.socket.send(buf.decode().rstrip("\r\n"))
-                    continue
+                    # Mirror prompts for phone-started turns only. Desktop still receives every event.
+                    if not method or (seq is not None and not self.first_input.get(tid)):
+                        continue
                 if not method:
                     f = self.pending.get(seq)
                     if f and not f.done():
@@ -272,14 +304,13 @@ class Codex:
                         else:
                             f.set_result(msg["result"])
                     continue
-                tid = p.get("threadId")
                 if seq is not None:
-                    if method == "item/tool/requestUserInput" and tid:
+                    if method == "item/tool/requestUserInput" and tid and (not self.socket or tid in self.interactive):
                         self.ask(seq, p)
                     elif method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval") and tid:
                         self.approvals[tid] = dict(key=seq, reason=p.get("reason") or "请求本次执行权限",
                                                     detail=p.get("command") or p.get("grantRoot") or "修改工作区文件")
-                    else:
+                    elif not self.socket:
                         self.write({"id": seq, "error": {"code": -32601, "message": "本客户端不支持该操作"}})
                 elif method == "serverRequest/resolved":
                     self.resolve(tid, p["requestId"])
@@ -291,21 +322,30 @@ class Codex:
                     elif method == "turn/completed" and not sample["done"].done():
                         sample["done"].set_result(sample["text"] if p["turn"]["status"] == "completed" else "")
                 elif method == "turn/started":
+                    if tid in self.releases:
+                        self.releases.pop(tid).cancel()
+                    self.first_input.pop(tid, None)
                     self.running[tid] = p["turn"]["id"]
                 elif method == "turn/completed":
+                    self.first_input.pop(tid, None)
                     self.running.pop(tid, None)
                     self.preview.pop(tid, None)
                     self.approvals.pop(tid, None)
                     self.questions.pop(tid, None)
-                    # Codex drains queued input just after turn/completed. Unloading here
-                    # would interrupt the next turn before its first userMessage arrives.
-                    if tid not in self.followups:
-                        self.interactive.discard(tid)
-                        self.unsubscribe(tid)
+                    if not self.socket:
+                        if p["turn"]["status"] == "completed":
+                            self.releases[tid] = asyncio.create_task(self.release_idle(tid))
+                        else:
+                            # Interrupted and failed turns leave their queue paused on disk.
+                            self.interactive.discard(tid)
+                            self.unsubscribe(tid)
+                elif method == "thread/queue/changed" and tid in self.releases:
+                    self.releases[tid].cancel()
+                    self.releases[tid] = asyncio.create_task(self.release_idle(tid))
                 elif method == "item/started":
                     item = p["item"]
                     if item["type"] == "userMessage":
-                        self.consumed(tid, item.get("clientId"))
+                        self.first_input.setdefault(tid, (item.get("clientId") or "").startswith(MOBILE_PREFIX))
                     part = activity(item)
                     if part and item["type"] == "commandExecution":
                         part["label"] = "正在运行命令"
@@ -325,7 +365,10 @@ class Codex:
                     f.set_exception(ValueError("Codex 已退出，请检查电脑。"))
             self.proc = None
             self.running.clear()
-            self.followups.clear()
+            self.first_input.clear()
+            for task in self.releases.values():
+                task.cancel()
+            self.releases.clear()
             self.preview.clear()
             self.approvals.clear()
             self.questions.clear()
@@ -337,7 +380,10 @@ class Codex:
         owner = Codex(socket)
         await owner.spawn()
         proc = owner.proc
-        self.desktop = owner
+
+        def ready(message):
+            self.desktop = owner
+            status(message)
 
         async def forward():
             async for packet in socket:
@@ -350,7 +396,7 @@ class Codex:
                 proc.stdin.write(line(msg))
                 await proc.stdin.drain()
 
-        tasks = {asyncio.create_task(owner.listen(status)), asyncio.create_task(forward())}
+        tasks = {asyncio.create_task(owner.listen(ready)), asyncio.create_task(forward())}
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -363,71 +409,78 @@ class Codex:
             await asyncio.gather(*tasks, return_exceptions=True)
             await proc.wait()
 
-    def consumed(self, tid, client_id):
-        ids = self.followups.get(tid)
-        if ids:
-            ids.discard(client_id)
-            if not ids:
-                del self.followups[tid]
-
     async def enqueue(self, tid, items):
-        client_id = MOBILE_PREFIX + str(uuid.uuid4())
-        if tid in self.running:
-            self.followups.setdefault(tid, set()).add(client_id)
-        try:
-            result = await self.call("thread/queue/add", threadId=tid, clientUserMessageId=client_id,
-                                     input=items)
-        except (ValueError, TimeoutError, OSError):
-            self.consumed(tid, client_id)
-            raise
+        result = await self.call("thread/queue/add", threadId=tid, clientUserMessageId=MOBILE_PREFIX + str(uuid.uuid4()),
+                                 input=items)
         return tid, result["queuedSubmission"]["id"]
 
-    async def queued_action(self, tid, key, *, steer, turn):
+    async def steer(self, tid, turn, **submission):
+        result = await self.call("turn/steer", threadId=tid, expectedTurnId=turn, **submission)
+        if result.get("turnId") != turn:
+            raise OSError("未确认目标轮次，请核对聊天记录。")
+
+    async def start_turn(self, tid, interactive, method, **params):
+        if interactive:
+            self.interactive.add(tid)
+        try:
+            await self.call(method, threadId=tid, **params)
+        except (ValueError, TimeoutError, OSError):
+            if self.proc and tid not in self.running and not self.socket:
+                self.interactive.discard(tid)
+                self.unsubscribe(tid)
+            raise
+
+    async def queued_action(self, history, tid, key, *, op, turn, interactive):
         async with self.lock:
-            await self.connect()
+            steer = op == "sendNow"
+            owner = self.steer_target(tid, turn) if steer else self.owner(tid)
+            await owner.connect()
             cursor = None
             while True:
-                entries = await self.call("thread/queue/list", threadId=tid, cursor=cursor)
-                entry = next((q for q in entries["data"] if q["id"] == key
-                              and q["clientUserMessageId"].startswith(MOBILE_PREFIX)), None)
+                entries = await owner.call("thread/queue/list", threadId=tid, cursor=cursor)
+                entry = next((q for q in entries["data"] if q["id"] == key), None)
                 cursor = entries["nextCursor"]
                 if entry or not cursor:
                     break
-            owner = self if tid in self.running else self.desktop
-            if steer:
-                if not owner or tid not in owner.running:
-                    raise ValueError("这轮任务未联动，消息仍在队列中。")
-                if not turn or owner.running[tid] != turn:
+            if not entry:
+                raise ValueError("这条消息已离开队列，请查看聊天记录。")
+            if op == "startQueued":
+                last = history.latest(tid)
+                if (not last or last["status"] not in ("failed", "interrupted")
+                        or last["turn_id"] != turn or tid in owner.running):
                     raise ValueError("当前任务已变化，请查看队列。")
+                try:
+                    await owner.resume(tid)
+                except WriterBusy as exc:
+                    raise ValueError("请在持有原聊天的电脑端继续队列。") from exc
+                await owner.start_turn(tid, interactive, "thread/queue/start", queuedSubmissionId=key)
+                return
+            if steer and owner.running.get(tid) != turn:
+                raise ValueError("当前任务已变化，请查看队列。")
             # The native queue can drain between list and delete. Only the successful
             # claimant may steer; turn/steer itself does not remove the queued item.
-            if not entry or not (await self.call("thread/queue/delete", threadId=tid, queuedSubmissionId=key))["deleted"]:
+            if not (await owner.call("thread/queue/delete", threadId=tid, queuedSubmissionId=key))["deleted"]:
                 raise ValueError("这条消息已离开队列，请查看聊天记录。")
-            client_id = entry["clientUserMessageId"]
             if not steer:
-                self.consumed(tid, client_id)
                 return
+            submission = dict(input=entry["input"], clientUserMessageId=entry["clientUserMessageId"])
+            if entry.get("responsesapiClientMetadata"):
+                submission["responsesapiClientMetadata"] = entry["responsesapiClientMetadata"]
             try:
                 if owner.proc:
                     try:
-                        result = await owner.call("turn/steer", threadId=tid, expectedTurnId=turn,
-                                                  input=entry["input"], clientUserMessageId=client_id)
+                        await owner.steer(tid, turn, **submission)
                     except ValueError:
                         if not owner.proc:
                             raise
                     else:
-                        if result.get("turnId") != turn:
-                            raise OSError("未确认目标轮次")
                         return
                 # Restore only an unsent or explicitly rejected item, never an uncertain delivery.
-                await self.connect()
-                await self.enqueue(tid, entry["input"])
+                target = self.owner(tid)
+                await target.connect()
+                await target.call("thread/queue/add", threadId=tid, **submission)
             except (OSError, TimeoutError, ValueError) as exc:
                 raise UnconfirmedSteer("未确认送达，请先核对聊天记录和队列。") from exc
-            finally:
-                self.consumed(tid, client_id)
-                if owner is self and self.proc and tid not in self.running and tid not in self.followups:
-                    self.unsubscribe(tid)
             raise ValueError("当前任务没有接收补充，消息已重新排队。")
 
     @property
@@ -441,6 +494,8 @@ class Codex:
         return mode
 
     async def resume(self, tid):
+        if self.socket and tid in (await self.call("thread/loaded/list"))["data"]:
+            return
         try:
             await self.call("thread/resume", threadId=tid, excludeTurns=True)
         except ValueError as exc:
@@ -452,47 +507,24 @@ class Codex:
         source = self.prediction_source
         if await self.prediction_mode(history, tid) != "gateway":
             return ""
-        owner = self.desktop
-        if owner and tid not in (await owner.call("thread/loaded/list"))["data"]:
-            owner = None
-        release = occupied = False
-        if not owner:
-            owner = self
-            async with self.lock:
-                if tid in self.running or tid in self.followups:
-                    return ""
-                if tid not in (await self.call("thread/loaded/list"))["data"]:
-                    try:
-                        await self.resume(tid)
-                        release = True
-                    except WriterBusy:
-                        occupied = True
-        try:
-            thread = (await owner.call("thread/read", threadId=tid, includeTurns=False))["thread"]
-            if (thread.get("id") != tid or thread.get("modelProvider") != "custom"
-                    or await models.prediction_mode(owner, history, tid) != "gateway"
-                    or source != self.prediction_source):
-                return ""
-            if (tid, turn) in owner.suggestions:
-                return owner.suggestions[tid, turn]
-            if (tid, turn) in owner.composer_calls.values():
-                return ""
-            # The phone requests a suggestion for an already completed turn.
-            metadata = dict(codexpp_prediction="1", prediction_source_thread_id=tid,
-                            prediction_source_turn_id=turn, prediction_trigger="catch_up")
-            if occupied:
-                return await self.detached_prediction(history, metadata, question, answer)
-            result = await owner.call("thread/sample", threadId=tid, expectedTurnId=turn, disableMcp=True,
-                                      threadSource="composer_predictions", turnTrigger="composer_predictions",
-                                      responsesapiClientMetadata=metadata, prompt=GATEWAY_PROMPT)
-            if result.get("sourceTurnId") != turn:
-                return ""
-            return suggestion(result.get("text"))
-        finally:
-            if release:
-                async with self.lock:
-                    if self.proc and tid not in self.running and tid not in self.followups:
-                        self.unsubscribe(tid)
+        owner = self.desktop or self
+        thread = (await owner.call("thread/read", threadId=tid, includeTurns=False))["thread"]
+        if (thread.get("id") != tid or thread.get("modelProvider") != "custom"
+                or source != self.prediction_source or tid in owner.running):
+            return ""
+        if (tid, turn) in owner.suggestions:
+            return owner.suggestions[tid, turn]
+        metadata = dict(codexpp_prediction="1", prediction_source_thread_id=tid,
+                        prediction_source_turn_id=turn, prediction_trigger="catch_up")
+        # Predictions must never resume a real chat or delay its handoff to Desktop.
+        if owner is self or thread["status"]["type"] != "idle":
+            return await self.detached_prediction(history, metadata, question, answer)
+        result = await owner.call("thread/sample", threadId=tid, expectedTurnId=turn, disableMcp=True,
+                                  threadSource="composer_predictions", turnTrigger="composer_predictions",
+                                  responsesapiClientMetadata=metadata, prompt=GATEWAY_PROMPT)
+        if result.get("sourceTurnId") != turn:
+            return ""
+        return suggestion(result.get("text"))
 
     @asynccontextmanager
     async def prediction_thread(self, **settings):
@@ -552,61 +584,61 @@ class Codex:
     async def picker(self, history, tid):
         async with self.lock:
             await self.connect()
-            menu, _ = await models.catalog(self, history, tid)
+            menu, _ = await models.catalog(self.owner(tid), history, tid)
             menu["predictionMode"] = await self.prediction_mode(history, tid)
             return menu
 
-    async def send(self, history, tid, project, text, *, fork_turn=None, selection=None, interactive=False):
+    async def send(self, history, tid, project, text, *, fork_turn=None, selection=None, interactive=False, steer_turn=None):
         async with self.lock:
-            await self.connect()
+            owner = self.owner(tid)
             items = feedback_input(history, tid, text)
+            if steer_turn is not None:
+                owner = self.steer_target(tid, steer_turn)
+                await owner.steer(tid, steer_turn, input=items, clientUserMessageId=MOBILE_PREFIX + str(uuid.uuid4()))
+                return tid, None
+            await owner.connect()
+            last = history.latest(tid) if tid else None
+            if tid and (tid in owner.running or (last and last["status"] == "inProgress") or history.queued(tid)):
+                if fork_turn is not None:
+                    raise ValueError("原聊天已开始执行，请确认后重新发送。")
+                # Both queue and steer inherit the active turn's settings.
+                if interactive and tid in owner.running:
+                    owner.interactive.add(tid)
+                return await owner.enqueue(tid, items)
             settings = {}
             changing = False
             if selection is not None:
-                menu, rules = await models.catalog(self, history, tid)
+                menu, rules = await models.catalog(owner, history, tid)
                 settings = models.resolve(menu, rules, selection, text)
                 changing = any(menu[k] != v for k, v in settings.items())
             if tid:
-                last = history.latest(tid)
-                if tid in self.running or (last and last["status"] == "inProgress"):
-                    if fork_turn is not None:
-                        raise ValueError("原聊天已开始执行，请确认后重新发送。")
-                    if changing:
-                        raise SettingsBusy("排队消息只能沿用当前模型和思考深度。")
-                    return await self.enqueue(tid, items)
                 if fork_turn is not None:
                     if fork_turn != (last["turn_id"] if last else ""):
                         raise ValueError("原聊天已有新消息，请确认后重新发送。")
-                    info = await self.call("thread/fork", threadId=tid, excludeTurns=True)
+                    info = await owner.call("thread/fork", threadId=tid, excludeTurns=True)
                     tid = info["thread"]["id"]
                 else:
                     try:
-                        await self.resume(tid)
+                        await owner.resume(tid)
                     except WriterBusy as exc:
                         if changing:
                             raise SettingsBusy("电脑正在使用这条聊天，无法替它更改模型或思考深度。") from exc
                         # The desktop writer continues to own idle chats. Its native
                         # queue wakes the same thread without a second writer.
                         try:
-                            return await self.enqueue(tid, items)
+                            return await owner.enqueue(tid, items)
                         except ValueError as rejected:
                             raise WriterBusy("电脑未接受排队请求，消息未发送。") from rejected
+                    if tid in owner.running or history.queued(tid):
+                        return await owner.enqueue(tid, items)
             else:
                 cwd = history.roots[project]
                 if not os.path.isdir(cwd):
                     raise ValueError("电脑上找不到这个项目的工作目录。")
-                info = await self.call("thread/start", cwd=cwd, historyMode="paginated")
+                info = await owner.call("thread/start", cwd=cwd, historyMode="paginated")
                 tid = info["thread"]["id"]
-            if interactive:
-                self.interactive.add(tid)
-            try:
-                await self.call("turn/start", threadId=tid, input=items,
-                                clientUserMessageId=MOBILE_PREFIX + str(uuid.uuid4()), **settings)
-            except ValueError:
-                if self.proc and tid not in self.running:
-                    self.interactive.discard(tid)
-                    self.unsubscribe(tid)
-                raise
+            await owner.start_turn(tid, interactive, "turn/start", input=items,
+                                   clientUserMessageId=MOBILE_PREFIX + str(uuid.uuid4()), **settings)
             return tid, None
 
     async def close(self):
@@ -639,8 +671,8 @@ class Bridge:
                 for tid, turn in self.codex.desktop.running.items():
                     if tid in self.chats and not self.chats[tid]["mine"]:
                         row = self.chats[tid]
-                        row.update(status="inProgress", turn=turn, canSteer=True,
-                                   mobileStarted=row["turn"] == turn and row["mobileStarted"])
+                        mobile = self.codex.desktop.first_input.get(tid, row["turn"] == turn and row["mobileStarted"])
+                        row.update(status="inProgress", turn=turn, canSteer=True, mine=mobile, mobileStarted=mobile)
             self.last = time.monotonic()
         return self.chats
 
@@ -758,6 +790,17 @@ class Bridge:
                 packet["error"] = "下一步预测失败，请检查电脑端的模型和 Codex CLI。"
         return packet
 
+    def prediction_task(self, tid, turn, mode, model, source):
+        key = (tid, turn, mode, model, source)
+        task = self.predictions.get(key)
+        if task and (not task.done() or task.result().get("text")):
+            return task
+        if len(self.predictions) >= 32:
+            del self.predictions[next(iter(self.predictions))]
+        task = asyncio.create_task(self.prediction(tid, turn, mode, model))
+        self.predictions[key] = task
+        return task
+
     async def session(self, reader, writer, release, *, compact=False, media=False, since=0, interactive=False, routes=False):
         opened = ""
         prediction = None
@@ -785,8 +828,8 @@ class Bridge:
 
         async def publish_models(tid):
             nonlocal prediction, observing, prediction_source, prediction_mode, prediction_models
-            current_source = self.codex.prediction_source
             menu = await self.codex.picker(self.db, tid)
+            current_source = self.codex.prediction_source
             if tid == opened:
                 if prediction_mode != menu["predictionMode"] or prediction_source != current_source:
                     prediction = observing = None
@@ -802,6 +845,12 @@ class Bridge:
                 last_routes = self.routes
                 push(dict(type="routes", **last_routes))
             chats = self.refresh()
+            desktop = self.codex.desktop
+            approvals = self.codex.approvals
+            questions = self.codex.questions
+            if desktop:
+                approvals = desktop.approvals | approvals
+                questions = desktop.questions | questions
             if (not suspended and prediction_mode and prediction_source != self.codex.prediction_source
                     and (not opened or opened in chats)):
                 try:
@@ -810,9 +859,9 @@ class Bridge:
                     prediction = observing = prediction_mode = None
                     push(dict(type="error", op="models", id=opened, message="登录已变更，请重新打开聊天。"))
             if suspended and compact:
-                pending = {tid: a["key"] for tid, a in self.codex.approvals.items() if tid in chats}
+                pending = {tid: a["key"] for tid, a in approvals.items() if tid in chats}
                 if (cached is not None or since) and (cached != chats or pending != seen):
-                    for event in notices(chats, cached, self.codex.approvals, seen, since):
+                    for event in notices(chats, cached, approvals, seen, since):
                         push(event)
                     seen = pending
             elif cached != chats:
@@ -821,11 +870,11 @@ class Bridge:
                     changes = [v for k, v in chats.items() if cached.get(k) != v]
                     push(dict(type="rows", rows=changes, removed=list(cached.keys() - chats.keys()), now=now))
                 else:
-                    push(dict(type="list", host=VERSION, modelPicker=True, queueActions=True, predictions=True,
+                    push(dict(type="list", host=VERSION, modelPicker=True, queueActions=True, directSteer=True, predictions=True,
                               compact=compact, media=media, rows=list(chats.values()), now=now))
             cached = chats
             if interactive:
-                prompts = {tid: next(iter(queue.values())) for tid, queue in self.codex.questions.items() if tid in chats}
+                prompts = {tid: next(iter(queue.values())) for tid, queue in questions.items() if tid in chats}
                 keys = {tid: prompt["key"] for tid, prompt in prompts.items()}
                 if suspended:
                     for tid, key in keys.items():
@@ -838,7 +887,7 @@ class Bridge:
             if opened in chats and not suspended:
                 chat = chats[opened]
                 queued = self.db.queued(opened)
-                approval = self.codex.approvals.get(opened)
+                approval = approvals.get(opened)
                 marker = (opened, chat["status"], chat["turn"], chat["done"], queued, approval)
                 changed = prev != marker
                 if changed or (following and chat["status"] == "inProgress"):
@@ -846,7 +895,7 @@ class Bridge:
                     data = self.db.page(opened, limit=12 if full else 1, media=media)
                     turns = data["turns"]
                     # Codex appends to the live dict in place. Keep a stable baseline for each phone.
-                    live = self.codex.preview.get(opened)
+                    live = self.codex.owner(opened).preview.get(opened)
                     state = dict(turn=turns[-1] if turns else None, live=live.copy() if live else None,
                                  queue=queued, approval=approval)
                     if full or state != tail or (not compact and changed):
@@ -875,8 +924,8 @@ class Bridge:
                         push(dict(type="usage", id=opened, **values))
                         last_usage = values
                     next_usage = time.monotonic() + (6 if chat["status"] == "inProgress" else 60)
-            if observing and not suspended:
-                turn, mode = observing
+            if observing and not suspended and prediction_source == self.codex.prediction_source:
+                turn, mode, waiting = observing
                 row = chats.get(opened)
                 if not row or row["turn"] != turn or row["status"] != "completed" or queued:
                     observing = None
@@ -887,7 +936,13 @@ class Bridge:
                                       text=owner.suggestions[opened, turn]))
                             observing = prediction = None
                             break
-            if prediction and not suspended and prediction.done():
+                    else:
+                        # A failed/cancelled desktop sample may complete without a suggestion.
+                        desktop = self.codex.desktop
+                        if waiting and (not desktop or (opened, turn) not in desktop.composer_calls.values()):
+                            prediction = self.prediction_task(opened, turn, mode, None, prediction_source)
+                            observing = (turn, mode, False)
+            if prediction and not suspended and prediction.done() and prediction_source == self.codex.prediction_source:
                 result = prediction.result()
                 prediction = None
                 row = chats.get(opened)
@@ -949,19 +1004,9 @@ class Bridge:
                         continue
                     prediction = observing = None
                     if mode != "model":
-                        model = None
-                        observing = (turn, mode)
-                        desktop = self.codex.desktop
-                        if mode == "desktop" or (desktop and ((tid, turn) in desktop.suggestions
-                                                              or (tid, turn) in desktop.composer_calls.values())):
-                            continue
-                    # Share in-flight and finished results across reconnects without blocking chat traffic.
-                    key = (tid, turn, mode, model, prediction_source)
-                    if key not in self.predictions:
-                        if len(self.predictions) >= 32:
-                            del self.predictions[next(iter(self.predictions))]
-                        self.predictions[key] = asyncio.create_task(self.prediction(tid, turn, mode, model))
-                    prediction = self.predictions[key]
+                        observing = (turn, mode, mode == "gateway")
+                    else:
+                        prediction = self.prediction_task(tid, turn, mode, model, prediction_source)
                 elif op in ("checkUpdate", "downloadUpdate"):
                     push(await asyncio.to_thread(update_package, req, release))
                 elif op == "document" and tid and tid == opened and isinstance(req.get("key"), str):
@@ -974,12 +1019,14 @@ class Bridge:
                 elif op == "more" and tid and tid == opened and isinstance(req.get("before"), int):
                     page = self.db.page(tid, req["before"], media=media)
                     push(dict(type="older", id=tid, **page))
-                elif op in ("send", "forkSend"):
+                elif op in ("send", "forkSend", "steer"):
                     text = req.get("text")
                     project = req.get("project", "-")
                     if not isinstance(text, str) or not 0 < len(text.strip()) <= 16000:
                         raise ValueError("请输入 1 至 16000 个字符。")
                     selection = req.get("selection")
+                    if op == "steer" and (not tid or tid != opened or not isinstance(req.get("turn"), str)):
+                        raise ValueError("请在当前聊天中立即发送。")
                     if op == "forkSend" and (not tid or fork_offer != (tid, text, chats[tid]["turn"], selection)):
                         raise ValueError("聊天或消息已变化，请重新发送。")
                     fork_offer = None
@@ -987,8 +1034,9 @@ class Bridge:
                         raise ValueError("请选择一个现有项目。")
                     try:
                         fork_turn = chats[tid]["turn"] if op == "forkSend" else None
-                        new_id, queued_id = await self.codex.send(self.db, tid, project, text, fork_turn=fork_turn,
-                                                                selection=selection, interactive=interactive)
+                        new_id, queued_id = await self.codex.send(
+                            self.db, tid, project, text, fork_turn=fork_turn, selection=selection,
+                            interactive=interactive, steer_turn=req["turn"] if op == "steer" else None)
                     except WriterBusy as exc:
                         fork_offer = (tid, text, chats[tid]["turn"], selection)
                         code = "settingsBusy" if isinstance(exc, SettingsBusy) else "writerBusy"
@@ -1004,25 +1052,27 @@ class Bridge:
                     push(receipt)
                     self.last = 0
                     prev = None
-                elif op in ("withdraw", "sendNow") and tid and tid == opened and isinstance(req.get("key"), str):
-                    steer = op == "sendNow"
-                    await self.codex.queued_action(tid, req["key"], steer=steer, turn=req.get("turn"))
-                    push(dict(type="steered" if steer else "withdrawn", id=tid, key=req["key"]))
+                elif op in ("withdraw", "sendNow", "startQueued") and tid and tid == opened and isinstance(req.get("key"), str):
+                    await self.codex.queued_action(self.db, tid, req["key"], op=op, turn=req.get("turn"), interactive=interactive)
+                    push(dict(type="withdrawn" if op == "withdraw" else "steered", id=tid, key=req["key"]))
+                    self.last = 0
                     prev = None
                 elif op == "stop" and tid:
-                    turn = self.codex.running.get(tid)
-                    if not turn or turn != req.get("turn"):
+                    owner = self.codex.owner(tid)
+                    turn = owner.running.get(tid)
+                    if not turn or turn != req.get("turn") or (owner.socket and not owner.first_input.get(tid)):
                         raise ValueError("仅能停止从这里发起的当前任务。")
-                    await self.codex.call("turn/interrupt", threadId=tid, turnId=turn)
+                    await owner.call("turn/interrupt", threadId=tid, turnId=turn)
                 elif op == "answer" and interactive and tid and tid == opened and not suspended:
-                    self.codex.answer(tid, req)
+                    self.codex.owner(tid).answer(tid, req)
                 elif op == "approve" and tid:
-                    approval = self.codex.approvals.get(tid)
+                    owner = self.codex.owner(tid)
+                    approval = owner.approvals.get(tid)
                     if not approval or approval["key"] != req.get("key"):
                         raise ValueError("这次请求已失效。")
                     decision = "accept" if req.get("yes") is True else "decline"
-                    self.codex.write({"id": approval["key"], "result": {"decision": decision}})
-                    self.codex.approvals.pop(tid)
+                    owner.write({"id": approval["key"], "result": {"decision": decision}})
+                    owner.approvals.pop(tid)
                 else:
                     raise ValueError("请求不受支持。")
             except UnconfirmedSteer as e:

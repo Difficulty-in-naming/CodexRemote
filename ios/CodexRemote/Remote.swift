@@ -36,6 +36,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
     @Published private(set) var pendingQuestions = Set<String>()
     @Published private(set) var answering = false
     @Published private(set) var queueActions = false
+    @Published private(set) var directSteer = false
     @Published private(set) var approval: Packet?
     @Published private(set) var live: Packet?
     @Published private(set) var more = false
@@ -112,6 +113,8 @@ struct PlayNote: Codable, Equatable, Identifiable {
     var connected: Bool { status.isEmpty }
     var inChat: Bool { !current.isEmpty || !project.isEmpty }
     var chat: Packet { rows.first { $0.rowID == current } ?? [:] }
+    var canSteer: Bool { chat.running && (chat["mine"] as? Bool == true || chat["canSteer"] as? Bool == true) }
+    var pausedQueue: Bool { directSteer && ["interrupted","failed"].contains(chat.string("status")) }
     var choices: [Packet] { menu.objects("choices") }
     var predictionMode: String { connected ? menu.string("predictionMode") : "" }
     private func setting(_ field: String) -> String {
@@ -133,7 +136,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
         starts.isEmpty ? rows : rows.sorted { activityTime($0) > activityTime($1) }
     }
     var outgoing: String {
-        guard connected, !chat.running, turns.last?.running != true else { return "" }
+        guard connected, !chat.running, turns.last?.running != true, !pausedQueue || queued.isEmpty else { return "" }
         return queued.first?.string("text") ?? starts[draftID]?.text ?? ""
     }
     var hasOtherUnread: Bool {
@@ -338,8 +341,9 @@ struct PlayNote: Codable, Equatable, Identifiable {
         sentText = draft
         sentNotes = notes
         sentMessage = value
-        sentModel = inherit ? [:] : selection
+        sentModel = inherit || chat.running || !queued.isEmpty ? [:] : selection
         var packet: Packet = ["text":value, "project":project.isEmpty ? "-" : project]
+        if op == "steer" { packet["turn"] = chat.string("turn") }
         if !sentModel.isEmpty { packet["selection"] = sentModel }
         send(op,packet)
     }
@@ -347,7 +351,8 @@ struct PlayNote: Codable, Equatable, Identifiable {
     func queueAction(_ id: String, now: Bool) {
         guard connected, queueKey.isEmpty else { return }
         queueKey = id
-        send(now ? "sendNow" : "withdraw",["key":id, "turn":chat.string("turn")])
+        let action = pausedQueue ? "startQueued" : "sendNow"
+        send(now ? action : "withdraw",["key":id, "turn":chat.string("turn")])
     }
 
     func answer(_ key: String, values: [Any]) {
@@ -429,6 +434,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
             delay = 1
             compact = msg["compact"] as? Bool == true
             queueActions = msg["queueActions"] as? Bool == true
+            directSteer = msg["directSteer"] as? Bool == true
         }
         var byID: [String:Packet] = Dictionary(uniqueKeysWithValues:(initial ? [] : rows).map { ($0.rowID,$0) })
         for id in msg["removed"] as? [String] ?? [] {
@@ -439,7 +445,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
         for row in msg.objects("rows") {
             track(row)
             if let start = starts[row.rowID] {
-                let accepted = row.running ? Double(row.integer("at")) > start.at : row.string("turn") != start.previous
+                let accepted = row.running || row.string("turn") != start.previous
                 if accepted { starts[row.rowID] = nil }
             }
             byID[row.rowID] = row
@@ -451,14 +457,18 @@ struct PlayNote: Codable, Equatable, Identifiable {
         if !current.isEmpty && byID[current] == nil && !waiting { open(""); error = "聊天已归档或不可用"; return }
         if initial && inChat {
             if !compact { send("open") }
-            if menu.isEmpty { send("models") }
+            send("models")
         }
     }
 
     private func updateQueue(_ items: [Packet]) {
         queued = items
+        if !items.isEmpty {
+            ticket = ""
+            prediction = ""
+        }
         guard !chat.running else { return }
-        if let item = items.first {
+        if let item = items.first, !pausedQueue {
             if starts[current]?.queuedID == item.rowID { return }
             starts[current] = Start(previous:chat.string("turn"),text:item.string("text"),queuedID:item.rowID)
         } else if let start = starts[current], !start.queuedID.isEmpty {
@@ -540,6 +550,8 @@ struct PlayNote: Codable, Equatable, Identifiable {
                 prompt = next
             }
         case "models" where current == id:
+            ticket = ""
+            prediction = ""
             menu = m
             if let model = selection["model"] {
                 let item = choices.first { $0.rowID == model }
@@ -596,14 +608,14 @@ struct PlayNote: Codable, Equatable, Identifiable {
             updateQueue(queued.filter { $0.rowID != m.string("key") })
         case "error":
             let op = m.string("op")
-            if op == "send" || op == "forkSend" {
+            if op == "send" || op == "steer" || op == "forkSend" {
                 if waiting && op == "send" && starts[sentKey]?.text == sentMessage {
                     starts[sentKey] = nil
                 }
                 waiting = false
             }
             if op == "answer" && current == id { answering = false }
-            if op == "withdraw" || op == "sendNow" { queueKey = "" }
+            if op == "withdraw" || op == "sendNow" || op == "startQueued" { queueKey = "" }
             if current == id, m.string("code") == "unconfirmed", let item = queued.first(where: { $0.rowID == m.string("key") }) {
                 draft += (draft.isEmpty ? "" : "\n")+item.string("text")
             }

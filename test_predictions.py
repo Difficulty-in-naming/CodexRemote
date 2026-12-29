@@ -13,7 +13,6 @@ async def check():
     client = Codex()
     calls = []
     account = None
-    occupied = False
     advance = False
     metadata = dict(codexpp_prediction="1", prediction_source_thread_id="test",
                     prediction_source_turn_id="latest", prediction_trigger="catch_up")
@@ -26,13 +25,8 @@ async def check():
         if method == "account/read":
             assert params["refreshToken"] is False
             return dict(account=account)
-        if method == "thread/loaded/list":
-            return dict(data=[] if occupied else ["test"])
-        if method == "thread/resume":
-            assert params["threadId"] == "test"
-            raise ValueError("thread test already has an active writer")
         if method == "thread/read":
-            return dict(thread=dict(id="test", modelProvider="custom"))
+            return dict(thread=dict(id="test", modelProvider="custom", status=dict(type="idle")))
         if method == "thread/start":
             assert params["ephemeral"] and params["isolatedDynamicTools"] and not params["dynamicTools"]
             assert params["threadSource"] == "composer_predictions" and "model" not in params
@@ -59,7 +53,12 @@ async def check():
     client.call = rpc
     client.proc = Mock()
     client.unsubscribe = Mock()
-    bridge = Mock(db=db, codex=client)
+    bridge = Bridge.__new__(Bridge)
+    bridge.db = db
+    bridge.codex = client
+    bridge.predictions = {}
+    client.desktop = Codex()
+    client.desktop.call = rpc
     db.queued.return_value = []
     db.latest.return_value = dict(turn_id="latest", status="completed")
     db.page.return_value = dict(turns=[dict(id="latest", status="completed", user=["哪项失败？"],
@@ -75,9 +74,9 @@ async def check():
         account = dict(type="chatgpt")
         assert await client.prediction_mode(db, "test") == "desktop"
         assert not (await predict())["text"]
-        assert calls.count("thread/sample") == 1 and calls.count("thread/loaded/list") == 1
+        assert calls.count("thread/sample") == 1 and "thread/resume" not in calls
         account = None
-        occupied = True
+        client.desktop = None
         assert await predict() == dict(type="prediction", id="test", turn="latest", mode="gateway", text="如何重试？")
         client.unsubscribe.assert_called_once_with("temp")
         assert not client.samples and calls.count("thread/sample") == calls.count("turn/start") == 1
@@ -85,6 +84,15 @@ async def check():
         assert not (await predict())["text"]
         assert calls.count("turn/start") == 2 and not client.samples
         assert not (await predict())["text"] and calls.count("turn/start") == 2
+        advance = False
+        args = ("test", "latest", "gateway", None, client.prediction_source)
+        empty = bridge.prediction_task(*args)
+        assert not (await empty)["text"]
+        db.latest.return_value = dict(turn_id="latest", status="completed")
+        retry = bridge.prediction_task(*args)
+        assert retry is not empty and bridge.prediction_task(*args) is retry
+        assert (await retry)["text"] == "如何重试？"
+        assert bridge.prediction_task(*args) is retry and "thread/resume" not in calls
         row.return_value = ("openai",)
         assert await client.prediction_mode(db, "test") == "desktop"
         row.return_value = ("custom",)
@@ -99,6 +107,8 @@ async def check():
     client.composer_calls[2] = ("test", "latest")
     client.observe_prediction(dict(id=2, result=dict(sourceTurnId="latest", text='{"suggestion":"继续吗？"}')))
     assert client.suggestions == {("test", "latest"): "继续吗？"}
+    client.remember("test", "latest", "")
+    assert client.suggestions["test", "latest"] == "继续吗？"
     source = client.prediction_source
     client.observe_prediction(dict(method="account/updated"))
     assert source != client.prediction_source

@@ -16,7 +16,7 @@ with ZipFile(apk) as z:
     dex = b"".join(z.read(p) for p in z.namelist() if p.endswith(".dex"))
     ios = root/"ios/CodexRemote"
     swift = "\n".join(path.read_text(encoding="utf-8") for path in ios.glob("*.swift"))
-    for label in ("最近", "按项目", "加载更多", "正在思考", "立即发送", "canSteer", "sendNow",
+    for label in ("最近", "按项目", "加载更多", "正在思考", "立即发送", "canSteer", "sendNow", "directSteer", "startQueued",
                   "有问题待回答", "全部跳过", "answers", "questionNotice", "mobileStarted", "远程终端", "连接与更新",
                   "正在检查 Unity…", "显示工具栏", "收起工具栏", "截图标注", "撤销", "放入草稿",
                   "暂存继续", "暂存", "这里想怎么改？", "轻点放标签，点标签写说明，拖动涂鸦",

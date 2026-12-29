@@ -57,8 +57,16 @@ async def linked_turn(bridge, tid, request):
         bridge.last = 0
         row = bridge.refresh()[tid]
         assert row["canSteer"] and not row["mine"] and row["turn"] == turn and not row["mobileStarted"]
+        assert (await request("steer", "stale", turn="old"))["type"] == "error"
+        assert (await request("steer", "direct correction", turn=turn))["type"] == "sent"
+        assert not bridge.db.queued(tid)
+        native = await call("thread/queue/add", threadId=tid, clientUserMessageId="desktop-1",
+                            input=[dict(type="text", text="desktop queue")])
+        native_id = native["queuedSubmission"]["id"]
+        assert bridge.db.queued(tid) == [dict(id=native_id, text="desktop queue")]
         first = (await request("send", "later"))["queuedId"]
         key = (await request("send", "send this now"))["queuedId"]
+        assert (await request("sendNow", key=native_id, turn=turn))["type"] == "steered"
         assert (await request("sendNow", key=key, turn="stale"))["type"] == "error"
         assert (await request("sendNow", key=key, turn=turn)) == dict(type="steered", id=tid, key=key)
         assert (await request("sendNow", key=key, turn=turn))["type"] == "error"
@@ -66,10 +74,32 @@ async def linked_turn(bridge, tid, request):
         assert bridge.codex.desktop.running[tid] == turn
         assert (await request("withdraw", key=first))["type"] == "withdrawn"
         await call("turn/interrupt", threadId=tid, turnId=turn)
+        async with asyncio.timeout(5):
+            while tid in bridge.codex.desktop.running or bridge.db.latest(tid)["status"] == "inProgress":
+                await asyncio.sleep(.02)
+        assert not bridge.db.catalog({})[tid]["mobileStarted"]
+        sent = await request("send", "from phone")
+        assert sent == dict(type="sent", origin=tid, id=tid), sent
+        async with asyncio.timeout(5):
+            while not bridge.codex.desktop.first_input.get(tid):
+                await asyncio.sleep(.02)
+        assert tid not in (await bridge.codex.call("thread/loaded/list"))["data"]
+        assert (await call("thread/loaded/list"))["data"] == [tid]
+        phone_turn = bridge.codex.desktop.running[tid]
+        await call("turn/interrupt", threadId=tid, turnId=phone_turn)
+        while tid in bridge.codex.desktop.running:
+            await asyncio.sleep(.02)
+        back = await call("turn/start", threadId=tid, input=[dict(type="text", text="from desktop")])
+        assert back["turn"]["id"] != phone_turn
+        while bridge.codex.desktop.running.get(tid) != back["turn"]["id"]:
+            await asyncio.sleep(.02)
+        await call("turn/interrupt", threadId=tid, turnId=back["turn"]["id"])
+        while tid in bridge.codex.desktop.running:
+            await asyncio.sleep(.02)
     await session
     assert bridge.codex.desktop is None
     row = bridge.db.catalog({})[tid]
-    assert row["turn"] == turn and not row["mobileStarted"]  # Steering doesn't change who started it.
+    assert row["turn"] == back["turn"]["id"] and not row["mobileStarted"]
 
 
 async def check(home):
@@ -178,7 +208,7 @@ async def check(home):
         active=(await bridge.codex.call("thread/read",threadId=tid))["thread"]
         assert active["model"]==selected["model"] and active["reasoningEffort"]=="high"
         print("Verified turn model / effort:",active["model"],selected["effort"],"->",active["reasoningEffort"])
-        first = (await request("send", "queued first"))["queuedId"]
+        first = (await request("send", "queued first", selection=dict(model=info["model"], effort="low")))["queuedId"]
         second = (await request("send", "steer this"))["queuedId"]
         assert [q["id"] for q in bridge.db.queued(tid)] == [first, second]
         assert (await request("sendNow", key=second, turn="stale"))["type"] == "error"
@@ -187,10 +217,26 @@ async def check(home):
         assert bridge.codex.running[tid] == turn
         assert [q["id"] for q in bridge.db.queued(tid)] == [first]
         assert (await request("withdraw", key=first))["type"] == "withdrawn"
-        assert tid not in bridge.codex.followups
         await bridge.codex.call("turn/interrupt", threadId=tid, turnId=turn)
         await wait_unloaded(bridge.codex, tid)
         assert bridge.db.catalog({})[tid]["mobileStarted"]
+        await bridge.codex.resume(tid)
+        await shell(bridge.codex, "Start-Sleep -Milliseconds 900")
+        external = (await request("send", "withdraw on desktop"))["queuedId"]
+        assert (await owner.call("thread/queue/delete", threadId=tid, queuedSubmissionId=external))["deleted"]
+        await wait_unloaded(bridge.codex, tid)
+        assert bridge.db.latest(tid)["status"] == "completed"
+        assert (await request("send", "stop with queue"))["type"] == "sent"
+        while tid not in bridge.codex.running:
+            await asyncio.sleep(.02)
+        paused = (await request("send", "paused item"))["queuedId"]
+        turn = bridge.codex.running[tid]
+        await bridge.codex.call("turn/interrupt",threadId=tid,turnId=turn)
+        await wait_unloaded(bridge.codex, tid)
+        assert (await request("startQueued", key=paused, turn="stale"))["type"] == "error"
+        assert (await request("startQueued", key=paused, turn=turn))["type"] == "steered"
+        await check_turn(bridge.codex, "paused item")
+        await wait_unloaded(bridge.codex, tid)
         await bridge.codex.call("thread/resume", threadId=tid, excludeTurns=True)
         await shell(bridge.codex, "Start-Sleep -Milliseconds 900")
         assert (await request("send", "during mobile turn"))["queuedId"]
@@ -198,7 +244,7 @@ async def check(home):
         await wait_unloaded(bridge.codex, tid)
         await linked_turn(bridge, tid, request)
         await owner.call("thread/resume", threadId=tid, excludeTurns=True)
-        print("OK: desktop and mobile queues, linked desktop steer, withdraw, duplicate and stale turn, writer released")
+        print("OK: shared queue, direct/queued steer, stale actions, desktop withdrawal, paused queue, same-thread handoff")
     finally:
         phone.close()
         await session
@@ -218,4 +264,4 @@ if __name__ == "__main__":
         os.environ["CODEX_HOME"] = tmp
         # An unrelated marketplace clone can keep the temporary home locked on Windows.
         (Path(tmp)/"config.toml").write_text("[features]\nplugins = false\n", encoding="utf-8")
-        asyncio.run(asyncio.wait_for(check(Path(tmp)), 45))
+        asyncio.run(asyncio.wait_for(check(Path(tmp)), 75))

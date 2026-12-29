@@ -93,7 +93,6 @@ struct Conversation: View {
             if remote.conflict == "settingsBusy" {
                 Button("沿用原设置排队") { remote.submit(inherit:true) }
             } else { Button("重试原聊天") { remote.submit() } }
-            if !remote.chat.running { Button("新建分支发送") { remote.submit("forkSend") } }
         }
     }
 
@@ -230,8 +229,8 @@ struct Conversation: View {
                             HStack {
                                 Text("已排队").foregroundStyle(Color.muted)
                                 Spacer()
-                                if remote.chat.running && remote.queueActions {
-                                    if remote.chat["mine"] as? Bool == true || remote.chat["canSteer"] as? Bool == true {
+                                if (remote.chat.running || remote.pausedQueue) && remote.queueActions {
+                                    if remote.canSteer || remote.pausedQueue {
                                         Button("立即发送") { remote.queueAction(item.rowID,now:true) }
                                     } else {
                                         Button("如何立即发送") {
@@ -259,7 +258,7 @@ struct Conversation: View {
     private var editor: some View {
         let typed = !remote.notes.isEmpty || !remote.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
         let stop = !typed && remote.chat.running && remote.chat["mine"] as? Bool == true
-        let queueing = typed && remote.chat.running
+        let queueing = typed && (remote.chat.running || !remote.queued.isEmpty)
         let enabled = remote.connected && !remote.waiting && (typed || stop)
         return VStack(alignment:.leading,spacing:0) {
             if !remote.notes.isEmpty { labels }
@@ -268,6 +267,14 @@ struct Conversation: View {
                 pickerButton(modelName,depth:false)
                 pickerButton(depthName(remote.effort),depth:true).layoutPriority(1)
                 Spacer(minLength:0)
+                if queueing && remote.directSteer && remote.canSteer {
+                    Button("立即发送") {
+                        remote.submit("steer", inherit:true)
+                        jump()
+                    }
+                    .font(.system(size:13,weight:.medium)).frame(minHeight:44).fixedSize()
+                    .disabled(!enabled || !remote.queueKey.isEmpty)
+                }
                 Button {
                     if stop { remote.send("stop",["turn":remote.chat.string("turn")]) }
                     else { submit() }

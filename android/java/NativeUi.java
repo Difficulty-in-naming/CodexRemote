@@ -41,7 +41,7 @@ final class NativeUi extends Views {
     final Chats adapter=new Chats();
     private final Set<String> expanded=new HashSet<>();
     String current="", project="", pending="", documentKey="";
-    boolean connected,compact,fresh,canPick,canPredict,queueActions,expandedReady;
+    boolean connected,compact,fresh,canPick,canPredict,queueActions,directSteer,expandedReady;
     JSONObject menu;
 
     NativeUi(Main a) {
@@ -435,7 +435,7 @@ final class NativeUi extends Views {
         if (home.getVisibility()==VISIBLE) adapter.refresh();
     }
 
-    private boolean thinking(JSONObject row) {
+    boolean thinking(JSONObject row) {
         return running(row) || localStarts.containsKey(str(row,"id"));
     }
 
@@ -474,6 +474,7 @@ final class NativeUi extends Views {
             canPick=m.optBoolean("modelPicker");
             canPredict=m.optBoolean("predictions");
             queueActions=m.optBoolean("queueActions");
+            directSteer=m.optBoolean("directSteer");
             offline.setVisibility(GONE);
             create.setEnabled(true);
             media.refresh();
@@ -489,8 +490,7 @@ final class NativeUi extends Views {
             String id=str(row,"id");
             rows.put(id,row);
             Start start=localStarts.get(id);
-            if (start!=null && (running(row) ? row.optLong("at")*1000L>start.at
-                    : !start.previousTurn.equals(str(row,"turn")))) localStarts.remove(id);
+            if (start!=null && (running(row) || !start.previousTurn.equals(str(row,"turn")))) localStarts.remove(id);
         }
         if (!expandedReady && !rows.isEmpty()) {
             if (a.prefs.contains("expanded")) expanded.addAll(a.prefs.getStringSet("expanded",Collections.emptySet()));
@@ -507,7 +507,7 @@ final class NativeUi extends Views {
         } else if (chat.getVisibility()==VISIBLE) {
             header();
             if (reconnect && !compact && !fresh) send("open");
-            if (canPick && (reconnect || menu==null && "list".equals(str(m,"type")))) send("models");
+            if (canPick && (reconnect || "list".equals(str(m,"type")))) send("models");
             composer.update();
         } else {
             adapter.refresh();

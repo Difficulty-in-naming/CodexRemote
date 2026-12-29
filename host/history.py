@@ -204,9 +204,9 @@ class History:
         for key, payload in self.queue.execute(
                 "SELECT id,payload_json FROM queued_items WHERE thread_id=? ORDER BY queue_order", (tid,)):
             item = json.loads(payload).get("UserInput") or {}
-            if (item.get("client_id") or "").startswith(MOBILE_PREFIX):
+            if item.get("client_id"):
                 text = "\n".join(p["text"] for p in item["content"] if p["type"] == "text")
-                entries.append(dict(id=key, text=text))
+                entries.append(dict(id=key, text=text or "［附件］"))
         return entries
 
     def document(self, tid, key):

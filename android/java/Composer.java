@@ -19,7 +19,7 @@ final class Composer extends LinearLayout {
     final EditText input;
     final PlayNotes notes;
     private String sentNotes="", sentMessage="";
-    private final TextView suggestion, model, effort, submit;
+    private final TextView suggestion, model, effort, submit, immediate;
     private JSONObject selection, sentSelection, usage;
     private String sentKey="", sentText="", ticket="", prediction="", queueKey="";
     private JSONArray queued=new JSONArray();
@@ -118,6 +118,10 @@ final class Composer extends LinearLayout {
         FrameLayout left=new FrameLayout(a);
         left.addView(selectors,FIT,FIT);
         ui.flex(bar,left);
+        immediate=ui.button("立即发送",()->submit("steer",true));
+        immediate.setTextSize(13);
+        immediate.setVisibility(GONE);
+        bar.addView(immediate);
         ui.space(bar,8);
         submit=ui.button("",()->{
             if (canStop) ui.send("stop","turn",str(ui.thread(),"turn"));
@@ -245,6 +249,11 @@ final class Composer extends LinearLayout {
                 && (chat.optBoolean("mine") || chat.optBoolean("canSteer"));
     }
 
+    private boolean pausedQueue() {
+        String status=str(ui.thread(),"status");
+        return ui.directSteer && (status.equals("interrupted") || status.equals("failed"));
+    }
+
     private void linkedHelp() {
         Views.Sheet sheet=ui.new Sheet("如何立即发送","关闭",.65f);
         TextView hint=ui.text("这轮任务没有联动，消息会在本轮结束后发送。\n\n下次请从手机发起任务，或在电脑端连接程序中点「联动打开 Codex」再开始任务。",ui.font,WHITE);
@@ -254,11 +263,13 @@ final class Composer extends LinearLayout {
     }
 
     void queue(JSONArray items) {
+        if (items.length()>0) ticket=prediction="";
+        if (starting && items.length()==0) ui.cancelStart(ui.current);
         queued=items;
         queue.removeAllViews();
         boolean busy=running(ui.thread());
         canSteer=canSendNow();
-        starting=!busy && items.length()>0 && ui.connected;
+        starting=!busy && !pausedQueue() && items.length()>0 && ui.connected;
         int first=starting?1:0;
         queueBox.setVisibility(items.length()==first?GONE:VISIBLE);
         if (!starting) ui.transcript.outgoing("",null);
@@ -281,8 +292,8 @@ final class Composer extends LinearLayout {
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
             box.addView(label,FILL,FIT);
             ui.flex(line,ui.text("已排队",Math.max(12,ui.font-1),MUTED));
-            if (busy && ui.queueActions) {
-                TextView now=canSteer ? ui.button("立即发送",()->queuedAction(key,true))
+            if ((busy || pausedQueue()) && ui.queueActions) {
+                TextView now=canSteer || pausedQueue() ? ui.button("立即发送",()->queuedAction(key,true))
                         : ui.button("如何立即发送",this::linkedHelp);
                 now.setEnabled(withdraw.isEnabled());
                 line.addView(now);
@@ -297,7 +308,7 @@ final class Composer extends LinearLayout {
         if (!ui.connected || !queueKey.isEmpty()) return;
         queueKey=key;
         queue(queued);
-        if (now) ui.send("sendNow","key",key,"turn",str(ui.thread(),"turn"));
+        if (now) ui.send(pausedQueue()?"startQueued":"sendNow","key",key,"turn",str(ui.thread(),"turn"));
         else ui.send("withdraw","key",key);
     }
 
@@ -335,6 +346,7 @@ final class Composer extends LinearLayout {
         update();
     }
     void models() {
+        ticket=prediction="";
         if (selection!=null) {
             JSONObject selected=choice(str(selection,"model"));
             List<String> levels=levels(selected);
@@ -403,6 +415,7 @@ final class Composer extends LinearLayout {
                 :("desktop".equals(mode) || "gateway".equals(mode)) && automaticPredictions();
         boolean ready=a.foreground && ui.connected && ui.canPredict && !ui.current.isEmpty()
                 && input.length()==0 && notes.empty() && !waiting() && queued.length()==0 && enabled
+                && !ui.thinking(ui.thread())
                 && "completed".equals(str(ui.thread(),"status")) && "completed".equals(str(turn,"status"))
                 && id.equals(str(ui.thread(),"turn")) && !str(turn,"answer").isEmpty();
         String key=ui.current+":"+id+":"+mode+":"+model;
@@ -426,10 +439,12 @@ final class Composer extends LinearLayout {
     void update() {
         boolean busy=running(ui.thread()), typed=!notes.empty() || !input.getText().toString().trim().isEmpty();
         boolean own=busy && ui.thread().optBoolean("mine");
-        if (queued.length()!=0 && (canSteer!=canSendNow() || starting!=(!busy && ui.connected))) queue(queued);
+        if (queued.length()!=0 && (canSteer!=canSendNow() || starting!=(!busy && !pausedQueue() && ui.connected))) queue(queued);
         boolean stop=own && !typed;
         boolean enabled=ui.connected && !waiting() && (stop || typed);
-        boolean queueing=busy && typed;
+        boolean queueing=(busy || queued.length()>0) && typed;
+        immediate.setVisibility(queueing && ui.directSteer && canSendNow()?VISIBLE:GONE);
+        immediate.setEnabled(enabled && queueKey.isEmpty());
         if (canStop!=stop || queueButton!=queueing || submit.getBackground()==null) {
             ui.pad(submit,queueing?13:0,0);
             submit.setText(queueing?"排队":"");
@@ -447,7 +462,7 @@ final class Composer extends LinearLayout {
         queueButton=queueing;
         submit.setEnabled(enabled);
         submit.setAlpha(enabled?1f:.42f);
-        submit.setContentDescription(stop?"停止":busy?"排队发送":"发送");
+        submit.setContentDescription(stop?"停止":queueing?"排队发送":"发送");
         String hint=predict()?"":busy?"回车排队":"输入消息";
         if (!hint.contentEquals(input.getHint())) input.setHint(hint);
         String id=value("model"), label=str(choice(id),"name");
@@ -469,11 +484,12 @@ final class Composer extends LinearLayout {
         sentMessage=message;
         sentKey=ui.draftKey();
         sentText=value;
-        sentSelection=inherit?null:selection;
+        sentSelection=inherit || running(ui.thread()) || queued.length()>0?null:selection;
         optimistic=!running(ui.thread()) && queued.length()==0 && op.equals("send") && !ui.current.isEmpty();
         if (optimistic) ui.starting(ui.current);
         if (!running(ui.thread()) && queued.length()==0) ui.transcript.outgoing(message,null);
-        ui.send(op,"text",message,"project",ui.project.isEmpty()?"-":ui.project,"selection",sentSelection);
+        if (op.equals("steer")) ui.send(op,"text",message,"turn",str(ui.thread(),"turn"));
+        else ui.send(op,"text",message,"project",ui.project.isEmpty()?"-":ui.project,"selection",sentSelection);
         update();
         ui.transcript.end();
     }
@@ -519,12 +535,12 @@ final class Composer extends LinearLayout {
     void error(JSONObject m) {
         String op=str(m,"op"), code=str(m,"code"), msg=str(m,"message");
         boolean same=sentKey.equals(ui.draftKey()) && !sentKey.isEmpty() && sentText.contentEquals(input.getText()) && sentNotes.equals(notes.serialized());
-        if (op.isEmpty() || op.equals("send") || op.equals("forkSend")) {
+        if (op.isEmpty() || op.equals("send") || op.equals("steer") || op.equals("forkSend")) {
             if (optimistic && waiting()) ui.cancelStart(sentKey);
             if (sentKey.equals(ui.draftKey()) && queued.length()==0) ui.transcript.outgoing("",null);
             sentKey="";
         }
-        if (op.isEmpty() || op.equals("withdraw") || op.equals("sendNow")) {
+        if (op.isEmpty() || op.equals("withdraw") || op.equals("sendNow") || op.equals("startQueued")) {
             queueKey="";
             if (code.equals("unconfirmed") && str(m,"id").equals(ui.current)) {
                 for (int i=0;i<queued.length();i++) {
@@ -542,7 +558,6 @@ final class Composer extends LinearLayout {
             conflict.addView(ui.text(msg,13,MUTED));
             LinearLayout actions=ui.row();
             ui.flex(actions,ui.button(mismatch?"沿用原设置":"重试原聊天",()->submit("send",mismatch)));
-            if (!running(ui.thread())) ui.flex(actions,ui.button("新建分支发送",()->submit("forkSend",false)));
             actions.addView(ui.button("取消",()->conflict.setVisibility(GONE)));
             conflict.addView(actions);
             conflict.setVisibility(VISIBLE);
