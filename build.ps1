@@ -7,10 +7,9 @@ $bt=Join-Path $Sdk 'build-tools/36.0.0'
 $android=Join-Path $Sdk 'platforms/android-35/android.jar'
 $src=Join-Path $PSScriptRoot 'android'
 New-Item -ItemType Directory -Force -Path $build,$deps | Out-Null
-if (!$HostOnly) {
+function Build-Android {
     $exe=if ($IsWindows) {'.exe'} else {''}
     $d8=if ($IsWindows) {'d8.bat'} else {'d8'}
-    $out=Join-Path $build ('android-'+[Guid]::NewGuid().ToString('N').Substring(0,8))
     New-Item -ItemType Directory -Force -Path "$out/gen","$out/obj","$out/dex"|Out-Null
     if (!(Test-Path "$deps/core.jar")) {
         Invoke-WebRequest https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar -OutFile "$deps/core.jar"
@@ -52,7 +51,19 @@ if (!$HostOnly) {
     & "$bt/zipalign$exe" -f 4 "$out/base.apk" $apk
     & "$bt/zipalign$exe" -c 4 $apk
     & "$bt/aapt$exe" dump badging $apk | Select-String 'package:|launchable-activity|sdkVersion|debuggable'
-    if ($Preview) { python "$PSScriptRoot/sign_preview.py" $bt $apk }
+    if ($Preview) {
+        python "$PSScriptRoot/sign_preview.py" $bt $apk
+        Remove-Item -LiteralPath $apk
+    }
+}
+if (!$HostOnly) {
+    $out=Join-Path (Resolve-Path -LiteralPath $build).Path '.android'
+    New-Item -ItemType Directory -Path $out | Out-Null
+    try {
+        Build-Android
+    } finally {
+        Remove-Item -LiteralPath $out -Recurse -Force
+    }
 }
 if (!$AndroidOnly) {
     $env:PYTHONPATH=$deps,"$PSScriptRoot/host" -join [IO.Path]::PathSeparator

@@ -25,7 +25,9 @@ import qrcode
 import relay
 from websockets.exceptions import WebSocketException
 if os.name == "nt":
+    import win32con
     import win32crypt
+    import win32gui
     import winreg
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -34,6 +36,7 @@ from server import Bridge, VERSION, linked_session
 
 PORT = 47653
 USB_PORT = 47655
+WINDOW_TITLE = f"Codex 远程 · {VERSION}"
 
 
 def login_start(enabled=None):
@@ -170,7 +173,7 @@ class Window:
             ips = ["127.0.0.1"]
         if not ips:
             raise ValueError("请先连接局域网或私人 VPN，再打开连接程序。")
-        root.title(f"Codex 远程 · {VERSION}")
+        root.title(WINDOW_TITLE)
         root.configure(bg="#141414")
         root.resizable(False, False)
         def label(text, size, color="#ffffff"):
@@ -669,6 +672,13 @@ class Window:
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and "--check" not in sys.argv and "--handover" not in sys.argv:
+        existing = win32gui.FindWindow("TkTopLevel", WINDOW_TITLE)
+        if existing:
+            if "--autostart" not in sys.argv:
+                win32gui.ShowWindow(existing, win32con.SW_RESTORE)
+                win32gui.BringWindowToTop(existing)
+            sys.exit(0)
     root = tk.Tk()
     if "--check" in sys.argv:
         root.withdraw()

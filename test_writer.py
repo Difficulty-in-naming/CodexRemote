@@ -86,6 +86,14 @@ async def linked_turn(bridge, tid, request):
         assert tid not in (await bridge.codex.call("thread/loaded/list"))["data"]
         assert (await call("thread/loaded/list"))["data"] == [tid]
         phone_turn = bridge.codex.desktop.running[tid]
+        bridge.last = 0
+        row = bridge.refresh()[tid]
+        assert row["turn"] == phone_turn and row["mobileStarted"] and row["canSteer"]
+        key = (await request("send", "phone follow-up"))["queuedId"]
+        assert (await request("steer", "phone correction", turn=phone_turn))["type"] == "sent"
+        assert [q["id"] for q in bridge.db.queued(tid)] == [key]
+        assert (await request("sendNow", key=key, turn=phone_turn))["type"] == "steered"
+        assert not bridge.db.queued(tid) and bridge.codex.desktop.running[tid] == phone_turn
         await call("turn/interrupt", threadId=tid, turnId=phone_turn)
         while tid in bridge.codex.desktop.running:
             await asyncio.sleep(.02)

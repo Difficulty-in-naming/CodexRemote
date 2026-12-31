@@ -1,0 +1,25 @@
+[Unit]
+Description=Codex Remote encrypted stream relay
+After=network.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/codexremote-relay
+ExecStart=/opt/codexremote-relay/venv/bin/python -I -B /opt/codexremote-relay/selfhost.py
+LoadCredential=host.key:/etc/codexremote-relay/host.key
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+MemoryMax=160M
+LimitNOFILE=512
+
+[Install]
+WantedBy=multi-user.target

@@ -11,6 +11,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import pkcs12
+from ci.artifacts import install
 
 tools, apk = map(Path, sys.argv[1:])
 app_id = b"studio.minigames.codexremote.preview"
@@ -32,11 +33,12 @@ if not keyfile.exists():
         fp.write(win32crypt.CryptProtectData(password+b"\n"+bundle, "Local Android preview",None,None,None,0))
 password, bundle = win32crypt.CryptUnprotectData(keyfile.read_bytes(),None,None,None,0)[1].split(b"\n",1)
 version = manifest.split(b"versionName='")[1].split(b"'")[0].decode()
-signed = apk.with_name(f"CodexRemote-{version}-preview.apk")
 signer = ["java","-jar",tools/"lib/apksigner.jar"]
 with tempfile.TemporaryDirectory(dir=keyfile.parent) as tmp:
+    signed = Path(tmp) / f"CodexRemote-{version}-preview.apk"
     p12 = Path(tmp)/"preview.p12"
     p12.write_bytes(bundle)
     subprocess.run(signer+["sign","--ks",p12,"--ks-type","PKCS12","--ks-pass","stdin",
                             "--v4-signing-enabled","false","--out",signed,apk],input=password+b"\n",check=True)
-subprocess.run(signer+["verify","--verbose",signed],check=True)
+    subprocess.run(signer+["verify","--verbose",signed],check=True)
+    install(signed, apk.parent)

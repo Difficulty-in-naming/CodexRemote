@@ -9,7 +9,13 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
+
+if __package__:
+    from .artifacts import install
+else:
+    from artifacts import install
 
 
 def output(*args):
@@ -61,11 +67,12 @@ def api(path):
     return json.loads(output("gh", "api", f"repos/{repo}/{path}"))
 
 
+@contextmanager
 def download(run_id, name, out, filename):
     # A retry must never pick up a stale file from another download.
-    folder = Path(tempfile.mkdtemp(prefix=name+"-", dir=out))
-    subprocess.run(["gh", "run", "download", run_id, "-R", repo, "-n", name, "-D", folder], check=True)
-    return folder / filename
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        subprocess.run(["gh", "run", "download", run_id, "-R", repo, "-n", name, "-D", folder], check=True)
+        yield Path(folder) / filename
 
 
 def sign(sha, unsigned, signed):
@@ -116,7 +123,7 @@ def publish(run_id):
         sys.exit("Invalid release version")
     tag = "v"+version
     prefix = "CodexRemote-"+version
-    out = Path("../build") / run_id
+    out = Path("../build")
     out.mkdir(parents=True, exist_ok=True)
     signed = out / (prefix+".apk")
     existing = set()
@@ -131,8 +138,10 @@ def publish(run_id):
             sys.exit("Expected a published Android release before adding desktop files")
     else:
         next(ready_jobs(run_id, ["android"]))
-        unsigned = download(run_id, "Android-signing-input", out, "CodexRemote-unsigned.apk")
-        sign(sha, unsigned, signed)
+        with download(run_id, "Android-signing-input", out, "CodexRemote-unsigned.apk") as unsigned:
+            staged = unsigned.with_name(signed.name)
+            sign(sha, unsigned, staged)
+            install(staged, out)
         notes = f"""Android 手机安装 **{signed.name}**。桌面包分别上传，已有连接程序可以继续使用。
 
 - Windows 64 位：Windows-x64
@@ -145,10 +154,11 @@ def publish(run_id):
 
     pending = {name for name in desktop if f"{prefix}-{name}.zip" not in existing}
     for target in ready_jobs(run_id, pending):
-        archive = download(run_id, target, out, f"{prefix}-{target}.zip")
-        with zipfile.ZipFile(archive) as z:
-            if not z.getinfo(desktop[target]).file_size or z.testzip():
-                sys.exit(f"Invalid archive: {archive}")
+        with download(run_id, target, out, f"{prefix}-{target}.zip") as staged:
+            with zipfile.ZipFile(staged) as z:
+                if not z.getinfo(desktop[target]).file_size or z.testzip():
+                    sys.exit(f"Invalid archive: {staged}")
+            archive = install(staged, out)
         subprocess.run(["gh", "release", "upload", tag, "-R", repo, archive], check=True)
         print("Published", archive.name)
 

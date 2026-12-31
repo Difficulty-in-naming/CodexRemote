@@ -88,6 +88,10 @@ Windows 包没有发行商代码签名，可能出现 SmartScreen 提示。请�
 
 在已有受保护 `relay.json` 的管理电脑上，用 `python ci/internal.py <Windows 或 Mac 公开构建的 ZIP 路径>` 生成 `../build/internal/` 下的内部包，可一次传入两个 ZIP。完整解压，保留程序旁的 `internal-relay.json`，Mac 请将整个文件夹一起移动。新电脑无需填写地址或密钥。内部包的注册凭据允许新电脑占用中继资源，请仅在可信范围分发。它不包含服务器主密钥，也不授予其他电脑的访问权。公开源码和 GitHub Actions 构建不预置任何中继，公开包和内部包请分目录存放。
 
+验证时拔掉数据线、关闭手机 Wi-Fi 和 VPN，保持应用在前台，等聊天列表加载完成后打开一条历史会话。Android 1.0.29 的「Cloudflare 中继」是所有中继共用的显示名称。服务器上用 `journalctl -u codexremote-relay -f` 看连接状态。`Mobile stream paired` 只表示通道已建立；若随即反复出现 `phone=1009`，请确认服务端已将下行数据分成不超过 32 KiB 的帧。若需回退，恢复电脑原有的加密配置后再次直连同步。
+
+服务端使用 `relay/selfhost.py` 和 `relay/codexremote-relay.service`，仅监听回环端口 47657。配套 Nginx 片段依赖站点已有的 `codex_proxy_rs` 上游和 `$connection_upgrade` 映射，只在 HTTPS 站点内引入。公网 IP 证书需要自动续期。不要将电脑的配对文件放到服务器上。
+
 **配对码相当于遥控权限。** 连接使用 TLS，手机核对二维码中的证书指纹。任何拿到完整配对码且能访问电脑的人，都可能阅读聊天、发送指令或响应执行授权。不要上传二维码、配对码、日志原文或真实聊天截图。手机丢失或配对码泄露时，在对应电脑上点「撤销配对」，该电脑的所有已配对手机都会断开。
 
 ## 在手机上试玩 Unity
@@ -187,7 +191,9 @@ python test_usage.py
 python ci/package_desktop.py
 ```
 
-成品在仓库上一级的 `build` 目录。Windows 也可用 `pwsh -File ./build.ps1 -HostOnly`。Mac 需要 Xcode 命令行工具，使用 Apple 芯片和 arm64 Python 构建。
+本地构建和发布下载统一使用仓库上一级的 `build` 目录。Windows 快捷方式和开机启动都指向 `../build/CodexRemote-Connect.exe`，不用按版本另建目录。重新构建前请先退出连接程序，再运行 `pwsh -File ./build.ps1 -HostOnly`。Mac 需要 Xcode 命令行工具，使用 Apple 芯片和 arm64 Python 构建。
+
+Windows、Mac、Android 正式版和测试版分别只保留最新成品。新版通过检查后才清理同平台、同渠道的旧包，下载和编译的临时目录用完即删除。
 
 ### Android
 
