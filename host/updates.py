@@ -1,10 +1,19 @@
 import base64
+import hashlib
+import json
+import os
 import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import urllib.error
 import urllib.request
-import re
-import sys
+import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 RELEASES = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]/"build"
@@ -37,6 +46,8 @@ def update_package(req, release=False):
 
 REPOSITORY = "Difficulty-in-naming/CodexRemote"
 RELEASE_PAGE = f"https://github.com/{REPOSITORY}/releases/latest"
+PROGRAM = "CodexRemote-Connect"
+MAX_PACKAGE = 256 * 1024 * 1024
 
 
 def desktop_release(location, current, target):
@@ -78,3 +89,109 @@ def check_desktop(current):
         raise ValueError(f"GitHub 返回 {exc.code}，请检查发布页。") from exc
     except OSError as exc:
         raise ValueError("无法读取 GitHub 版本信息，请检查网络。") from exc
+
+
+def release_digest(version, url):
+    name = url.rsplit("/", 1)[1]
+    api = f"https://api.github.com/repos/{REPOSITORY}/releases/tags/v{version}"
+    try:
+        with urllib.request.urlopen(api, timeout=12) as response:
+            if response.geturl() != api:
+                raise ValueError("发布信息来源不匹配。")
+            release = json.load(response)
+        if release["tag_name"] != "v"+version or release["draft"] or release["prerelease"]:
+            raise ValueError("不是指定的正式版。")
+        digests = [a.get("digest") for a in release["assets"]
+                   if a["name"] == name and a["browser_download_url"] == url]
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 429):
+            raise
+        # Shared networks can exhaust GitHub's anonymous API quota.
+        page = f"https://github.com/{REPOSITORY}/releases/expanded_assets/v{version}"
+        with urllib.request.urlopen(page, timeout=12) as response:
+            if response.geturl() != page:
+                raise ValueError("发布附件来源不匹配。")
+            html = response.read(1024 * 1024).decode()
+        digests = re.findall(r'<clipboard-copy [^>]*aria-label="Copy to clipboard digest for '
+                             + re.escape(name) + r'"[^>]*value="(sha256:[a-f0-9]{64})"', html)
+    if len(digests) != 1 or not re.fullmatch("sha256:[a-f0-9]{64}", digests[0] or ""):
+        raise ValueError("未找到对应安装包的 SHA-256 校验值。")
+    return digests[0][7:]
+
+
+def download_desktop(url, digest, archive):
+    checksum = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=30) as response, archive.open("xb") as output:
+        source = urlsplit(response.geturl())
+        if source.scheme != "https" or source.hostname not in ("github.com", "release-assets.githubusercontent.com"):
+            raise ValueError("安装包下载来源不匹配。")
+        while chunk := response.read(1024 * 1024):
+            if output.tell() + len(chunk) > MAX_PACKAGE:
+                raise ValueError("安装包过大。")
+            checksum.update(chunk)
+            output.write(chunk)
+    if checksum.hexdigest() != digest:
+        raise ValueError("安装包校验失败，请重新检查更新。")
+
+
+def unpack_desktop(archive, folder, version):
+    mac = sys.platform == "darwin"
+    candidate = folder / (PROGRAM + (".app" if mac else ".exe"))
+    with zipfile.ZipFile(archive) as bundle:
+        if mac:
+            if sum(item.file_size for item in bundle.infolist()) > MAX_PACKAGE:
+                raise ValueError("Mac 应用过大。")
+            for entry in bundle.infolist():
+                if not entry.filename.startswith(candidate.name + "/") or ".." in entry.filename.split("/"):
+                    raise ValueError("Mac 安装包目录异常。")
+        else:
+            entry = bundle.getinfo(candidate.name)
+            if not 0 < entry.file_size <= MAX_PACKAGE:
+                raise ValueError("连接程序大小异常。")
+            with bundle.open(entry) as source, candidate.open("xb") as output:
+                shutil.copyfileobj(source, output)
+    exe = candidate
+    if mac:
+        # ditto preserves the framework symlinks inside a signed PyInstaller bundle.
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", archive, folder], check=True, timeout=60)
+        info = plistlib.loads((candidate / "Contents/Info.plist").read_bytes())
+        if (info["CFBundleIdentifier"] != "studio.minigames.codexremote.connect"
+                or info["CFBundleShortVersionString"] != version):
+            raise ValueError("Mac 应用身份或版本不匹配。")
+        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", candidate], check=True, timeout=45)
+        exe = candidate / "Contents/MacOS" / PROGRAM
+    subprocess.run([exe, "--check", version], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                   check=True, timeout=45)
+    return candidate
+
+
+class DesktopUpdate:
+    def __init__(self, version, url):
+        self.version = version
+        digest = release_digest(version, url)
+        self.stage = tempfile.TemporaryDirectory(prefix=".codexremote-", dir=RELEASES, ignore_cleanup_errors=True)
+        folder = Path(self.stage.name)
+        archive = folder / "update.zip"
+        download_desktop(url, digest, archive)
+        self.candidate = unpack_desktop(archive, folder, version)
+        self.verified = self.candidate.stat()
+        archive.unlink()
+
+    def install(self, live, original):
+        if live.is_symlink() or not os.path.samestat(live.stat(), original):
+            raise ValueError("连接程序已被替换，请重新打开后检查更新。")
+        staged = self.candidate.stat()
+        if (self.candidate.is_symlink() or not os.path.samestat(staged, self.verified)
+                or staged.st_mtime_ns != self.verified.st_mtime_ns or staged.st_size != self.verified.st_size):
+            raise ValueError("待安装的程序发生变化，请重新检查更新。")
+        # Windows keeps the running EXE locked against deletion, but allows a rename.
+        backup = live.with_name(live.name + ".previous")
+        live.replace(backup)
+        try:
+            self.candidate.rename(live)
+        except OSError:
+            backup.rename(live)
+            raise
+        if backup.is_dir():
+            shutil.rmtree(backup, ignore_errors=True)
+        self.stage.cleanup()

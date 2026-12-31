@@ -17,7 +17,7 @@ import tempfile
 import threading
 import tkinter as tk
 import webbrowser
-from updates import check_desktop, RELEASE_PAGE
+from updates import DesktopUpdate, check_desktop, RELEASE_PAGE
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -224,6 +224,19 @@ class Window:
             self.autostart.set(login_start())
         except (OSError, plistlib.InvalidFileException):
             toggle.configure(state="disabled", text="无法读取启动项")
+        self.pending_update = None
+        self.live = None
+        exe = Path(sys.executable)
+        program = exe.parents[2] if sys.platform == "darwin" else exe
+        if getattr(sys, "frozen", False) and program.suffix.lower() in (".app", ".exe"):
+            self.live = program
+            self.original = self.live.stat()
+            self.update_off = self.store / "auto-update.off"
+            self.auto_update = tk.BooleanVar(value=not self.update_off.exists())
+            tk.Checkbutton(options, text="自动更新", variable=self.auto_update, command=self.toggle_updates,
+                           bg="#141414", fg="white", activebackground="#141414", activeforeground="white",
+                           selectcolor="#303030").pack(side="left", padx=10)
+            root.after(5000, self.scheduled_update)
         buttons = tk.Frame(root, bg="#141414")
         buttons.pack(pady=(10,20))
         self.copy_button = ttk.Button(buttons, text="复制配对码", command=self.copy)
@@ -233,6 +246,8 @@ class Window:
         for button in (self.copy_button, self.reset_button, self.terminal_button, self.update_button):
             button.pack(side="left", padx=6)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        if sys.platform == "darwin":
+            root.createcommand("tk::mac::Quit", self.close)
         self.worker = threading.Thread(target=self.serve, daemon=True)
         self.worker.start()
         if "--handover" in sys.argv:
@@ -361,20 +376,55 @@ class Window:
                 parent=self.root, default="no"):
             self.loop.call_soon_threadsafe(terminal.issue)
 
-    def check_update(self):
+    def toggle_updates(self):
+        enabled = self.auto_update.get()
+        try:
+            if enabled:
+                self.update_off.unlink(missing_ok=True)
+                self.check_update(automatic=True)
+            else:
+                self.update_off.touch()
+        except OSError as exc:
+            self.auto_update.set(not enabled)
+            messagebox.showerror("自动更新", f"无法保存更新设置：{exc}", parent=self.root)
+
+    def scheduled_update(self):
+        if self.auto_update.get():
+            self.check_update(automatic=True)
+        self.root.after(6 * 60 * 60 * 1000, self.scheduled_update)
+
+    def check_update(self, automatic=False):
+        if self.update_button.instate(["disabled"]):
+            return
+        if self.pending_update:
+            if not automatic:
+                self.close(restart=True)
+            return
         self.update_button.configure(text="检查中…", state="disabled")
 
         def check():
             try:
-                version, url = check_desktop(VERSION)
-                self.messages.put(("update", version, url))
+                version, result = check_desktop(VERSION)
+                if result and self.live:
+                    self.messages.put(("downloading",))
+                    result = DesktopUpdate(version, result)
             except ValueError as exc:
-                self.messages.put(("update", None, str(exc)))
+                version, result = None, str(exc)
+            except Exception:
+                version, result = None, "下载或验证新版失败。请检查网络和安装目录写入权限。"
+            self.messages.put(("update", version, result, automatic))
         threading.Thread(target=check, daemon=True).start()
 
-    def show_update(self, version, result):
+    def show_update(self, version, result, automatic):
         self.update_button.configure(text="检查更新", state="normal")
-        if not version:
+        if isinstance(result, DesktopUpdate):
+            self.pending_update = result
+            self.update_button.configure(text="重启更新")
+            if not automatic:
+                self.root.after_idle(self.check_update)
+        elif automatic:
+            return
+        elif not version:
             if messagebox.askyesno("检查更新", result+"\n打开 GitHub 发布页？", parent=self.root):
                 webbrowser.open(RELEASE_PAGE)
         elif result:
@@ -540,6 +590,8 @@ class Window:
                                                state="disabled" if message[1] else "normal")
                 elif message[0] == "update":
                     self.show_update(*message[1:])
+                elif message[0] == "downloading":
+                    self.update_button.configure(text="下载中…")
                 elif message[0] == "pair":
                     self.ask_pair(*message[1:])
                 elif message[0] == "dismiss" and self.request and self.request[0] is message[1]:
@@ -586,22 +638,42 @@ class Window:
                     self.relay_task.cancel()
                 runner.run(self.bridge.codex.close())
 
-    def close(self):
+    def close(self, restart=False):
+        if restart and not messagebox.askokcancel("重启更新",
+                f"已验证 {self.pending_update.version}，现在重启连接程序？手机会短暂断开。", parent=self.root):
+            return
         if self.bridge and self.bridge.codex.desktop:
             messagebox.showinfo("桌面已联动", "请先等任务完成并退出联动的 Codex，再关闭连接程序。", parent=self.root)
             return
-        if self.bridge and self.bridge.codex.running:
+        if self.bridge and (self.bridge.codex.running or self.bridge.terminal.writer):
+            if restart:
+                messagebox.showinfo("稍后更新", "请等手机任务完成、关闭手机终端后再重启。", parent=self.root)
+                return
             if not messagebox.askokcancel("关闭连接", "还有手机发起的任务在执行，退出可能中断任务。仍要退出吗？"):
                 return
-        self.root.destroy()
+        if self.pending_update and (restart or self.auto_update.get()):
+            try:
+                self.pending_update.install(self.live, self.original)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("未能安装更新", f"请重新打开连接程序后再试。\n{exc}", parent=self.root)
+                if restart:
+                    return
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.worker.join(timeout=3)
+        if restart:
+            try:
+                subprocess.Popen([sys.executable], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+            except OSError as exc:
+                messagebox.showerror("更新已安装", f"请手动重新打开连接程序。\n{exc}", parent=self.root)
+        self.root.destroy()
 
 
 if __name__ == "__main__":
     root = tk.Tk()
     if "--check" in sys.argv:
         root.withdraw()
+        if len(sys.argv) == 3 and sys.argv[2] != VERSION:
+            sys.exit(1)
         with tempfile.TemporaryDirectory() as d:
             window = Window.__new__(Window)
             from types import SimpleNamespace
