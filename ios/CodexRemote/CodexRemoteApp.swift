@@ -175,6 +175,7 @@ struct QRScanner: UIViewControllerRepresentable {
 struct TerminalView: View {
     let pair: Pairing
     let thread: String
+    let chat: Connection
     @State private var wire = Connection()
     @State private var state = "connecting"
     @State private var code = ""
@@ -303,7 +304,7 @@ struct TerminalView: View {
                 message = reply["message"] as? String ?? "请更新电脑连接程序后再使用终端。"
             }
         }
-        wire.start(pair,hello:["op":"terminal","token":pair.token,"id":thread,"access":access,"code":code])
+        wire.start(pair,hello:["op":"terminal","token":pair.token,"id":thread,"access":access,"code":code], via:chat)
         code = ""
     }
 }

@@ -46,11 +46,12 @@ struct Pairing {
         kSecAttrAccount as String: "paired-host"
     ]
 
-    func connection(_ address: NWEndpoint.Host, port: NWEndpoint.Port = 47653) -> NWConnection {
-        Self.transport(address, port: port) { $0 == fingerprint }
+    func connection(_ address: NWEndpoint.Host, port: NWEndpoint.Port = 47653, local: NWEndpoint? = nil) -> NWConnection {
+        Self.transport(address, port: port, local: local) { $0 == fingerprint }
     }
 
-    static func transport(_ host: NWEndpoint.Host, port: NWEndpoint.Port = 47653, verify: @escaping (Data) -> Bool) -> NWConnection {
+    static func transport(_ host: NWEndpoint.Host, port: NWEndpoint.Port = 47653, local: NWEndpoint? = nil,
+                          verify: @escaping (Data) -> Bool) -> NWConnection {
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
             let ref = sec_trust_copy_ref(trust).takeRetainedValue()
@@ -60,7 +61,12 @@ struct Pairing {
             }
             complete(verify(Data(SHA256.hash(data: SecCertificateCopyData(cert) as Data))))
         }, .main)
-        return NWConnection(host: host, port: port, using: NWParameters(tls: tls, tcp: .init()))
+        let params = NWParameters(tls: tls, tcp: .init())
+        if let local {
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = local
+        }
+        return NWConnection(host: host, port: port, using: params)
     }
 
     // The first entry is active. A legacy keychain item contains just one plain CR1 code.
@@ -240,6 +246,109 @@ struct Pairing {
     }
 }
 
+// Ask the relay for the other TCP mapping, then reuse our local endpoint for simultaneous open.
+@MainActor final class Punch {
+    private var active: NWConnection?
+    private var timeout: Task<Void, Never>?
+    private var done: ((NWConnection?) -> Void)?
+    private var response = Data()
+
+    func start(_ pair: Pairing, via chat: Connection, completion: @escaping (NWConnection?) -> Void) {
+        let routes = pair.routes
+        let ticket = routes.string("ticket")
+        guard routes.string("url").range(of: "^wss://[a-zA-Z0-9.-]{1,253}$", options: .regularExpression) != nil,
+              let host = URL(string: routes.string("url"))?.host,
+              ticket.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            completion(nil)
+            return
+        }
+        let nonce = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let params = NWParameters.tls
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: "0.0.0.0", port: .any)
+        let rendezvous = NWConnection(host: NWEndpoint.Host(host), port: 443, using: params)
+        active = rendezvous
+        done = completion
+        timeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            if !Task.isCancelled { self?.finish(nil) }
+        }
+        chat.send(["op":"punch", "nonce":nonce])
+        let request = "GET /p2p/phone HTTP/1.1\r\nHost: \(host)\r\nAuthorization: Bearer \(ticket)\r\nX-Punch: \(nonce)\r\nConnection: close\r\n\r\n"
+        rendezvous.start(queue: .main)
+        rendezvous.send(content: Data(request.utf8), completion: .contentProcessed { [weak self, weak rendezvous] error in
+            Task { @MainActor in
+                guard let self, let rendezvous, self.active === rendezvous else { return }
+                guard error == nil, let local = rendezvous.currentPath?.localEndpoint else {
+                    self.finish(nil)
+                    return
+                }
+                self.read(rendezvous, local, pair)
+            }
+        })
+    }
+
+    private func read(_ server: NWConnection, _ local: NWEndpoint, _ pair: Pairing) {
+        server.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self, weak server] data, _, end, error in
+            Task { @MainActor in
+                guard let self, let server, self.active === server else { return }
+                if let data { self.response.append(data) }
+                let text = String(decoding: self.response, as: UTF8.self)
+                guard text.contains("\r\n\r\n") else {
+                    if end || error != nil || self.response.count > 4096 { self.finish(nil) }
+                    else { self.read(server, local, pair) }
+                    return
+                }
+                guard text.hasPrefix("HTTP/1.1 200 "),
+                      let line = text.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("x-peer: ") }),
+                      let address = line.dropFirst(8).split(separator: ":").first,
+                      let ip = IPv4Address(String(address)), !IPRequest.isPrivate(ip),
+                      !ip.isLoopback, !ip.isLinkLocal, !ip.isMulticast,
+                      let port = NWEndpoint.Port(String(line.split(separator: ":").last ?? "")), port.rawValue >= 1024 else {
+                    self.finish(nil)
+                    return
+                }
+                server.cancel()
+                self.dial(pair, ip, port, local, retry: 0)
+            }
+        }
+    }
+
+    private func dial(_ pair: Pairing, _ ip: IPv4Address, _ port: NWEndpoint.Port, _ local: NWEndpoint, retry: Int) {
+        let peer = pair.connection(.ipv4(ip), port: port, local: local)
+        active = peer
+        peer.stateUpdateHandler = { [weak self, weak peer] state in
+            Task { @MainActor in
+                guard let self, let peer, self.active === peer else { return }
+                switch state {
+                case .ready: self.finish(peer)
+                case .failed(.posix(.ECONNREFUSED)) where retry < 2:
+                    peer.cancel()
+                    try? await Task.sleep(nanoseconds: retry == 0 ? 250_000_000 : 600_000_000)
+                    if self.active === peer { self.dial(pair, ip, port, local, retry: retry + 1) }
+                case .failed, .waiting: self.finish(nil)
+                default: break
+                }
+            }
+        }
+        peer.start(queue: .main)
+    }
+
+    private func finish(_ peer: NWConnection?) {
+        let callback = done
+        if peer != nil { active = nil }
+        cancel()
+        callback?(peer)
+    }
+
+    func cancel() {
+        timeout?.cancel()
+        active?.cancel()
+        active = nil
+        done = nil
+    }
+}
+
 // The QR pin is checked during TLS, before the pairing secret is sent.
 @MainActor final class Connection {
     private var socket: NWConnection?
@@ -256,9 +365,13 @@ struct Pairing {
     private var relay: RelayPipe?
     private var probe: Task<Void, Never>?
     private var checking: NWConnection?
+    private var punch: Punch?
+    private var lastPunch = Date.distantPast
+    private var punchScope = ""
+    private(set) var p2p = false
     private var lastSend = Date.distantPast
     private(set) var direct: NWEndpoint.Host?
-    var connected: Bool { socket != nil || !candidates.isEmpty || relay != nil }
+    var connected: Bool { socket != nil || !candidates.isEmpty || relay != nil || punch != nil }
     var relayed: Bool { relay != nil && socket != nil }
 
     private func addresses(_ pair: Pairing) -> [NWEndpoint.Host] {
@@ -273,9 +386,26 @@ struct Pairing {
 
     private var initial: Packet?
 
-    func start(_ pair: Pairing, hello: Packet? = nil) {
+    func start(_ pair: Pairing, hello: Packet? = nil, via chat: Connection? = nil) {
         stop()
         initial = hello
+        if let chat, chat.p2p, hello != nil {
+            let attempt = Punch()
+            punch = attempt
+            expectResponse(in: 20)
+            attempt.start(pair, via: chat) { [weak self] peer in
+                guard let self else {
+                    peer?.cancel()
+                    return
+                }
+                self.punch = nil
+                if let peer {
+                    self.watchPath(peer)
+                    self.adopt(peer, pair, nil, punched: true)
+                } else { self.openRelay(pair) }
+            }
+            return
+        }
         let routes = pair.routes
         if routes.string("url").isEmpty {
             openDirect(pair)
@@ -352,13 +482,17 @@ struct Pairing {
         peer.start(queue: .main)
     }
 
-    private func adopt(_ peer: NWConnection, _ pair: Pairing, _ ip: NWEndpoint.Host?) {
+    private func adopt(_ peer: NWConnection, _ pair: Pairing, _ ip: NWEndpoint.Host?, punched: Bool = false) {
         fallbackDelay?.cancel()
         fallback = nil
         for other in candidates where other !== peer { other.cancel() }
         candidates.removeAll()
         pauseProbes()
-        if ip != nil { relay?.stop(); relay = nil }
+        if ip != nil || punched {
+            relay?.stop()
+            relay = nil
+        }
+        p2p = punched
         direct = ip
         socket?.cancel()
         socket = peer
@@ -371,6 +505,12 @@ struct Pairing {
     }
 
     func pauseProbes() {
+        punch?.cancel()
+        punch = nil
+        pauseLAN()
+    }
+
+    private func pauseLAN() {
         probe?.cancel()
         probe = nil
         checking?.cancel()
@@ -378,7 +518,7 @@ struct Pairing {
     }
 
     func probeDirect(_ pair: Pairing, successes: Int = 0, index: Int = 0, immediate: Bool = false) {
-        pauseProbes()
+        pauseLAN()
         guard relayed else { return }
         let ips = addresses(pair)
         let ip = ips[index % ips.count]
@@ -403,7 +543,30 @@ struct Pairing {
             }
             peer.start(queue: .main)
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if !Task.isCancelled { self.probeDirect(pair, index: index + 1) }
+            if !Task.isCancelled {
+                self.probePeer(pair)
+                self.probeDirect(pair, index: index + 1)
+            }
+        }
+    }
+
+    private func probePeer(_ pair: Pairing) {
+        guard relayed, let current = socket, punch == nil, pair.routes.string("p2p") == "tcp1",
+              pair.scope != punchScope || Date().timeIntervalSince(lastPunch) > 60 else { return }
+        lastPunch = Date()
+        punchScope = pair.scope
+        let attempt = Punch()
+        punch = attempt
+        attempt.start(pair, via: self) { [weak self, weak current] peer in
+            self?.punch = nil
+            guard let peer else { return }
+            guard let self, let current, self.socket === current, self.relayed,
+                  Date().timeIntervalSince(self.lastSend) > 2 else {
+                peer.cancel()
+                return
+            }
+            self.watchPath(peer)
+            self.adopt(peer, pair, nil, punched: true)
         }
     }
 
@@ -444,6 +607,7 @@ struct Pairing {
         relay?.stop()
         relay = nil
         direct = nil
+        p2p = false
         deadline?.cancel()
         socket?.cancel()
         socket = nil
@@ -458,7 +622,7 @@ struct Pairing {
 
     func send(_ object: Packet, payload: Data? = nil) {
         guard let connection = socket, var data = try? JSONSerialization.data(withJSONObject: object) else { return }
-        lastSend = Date()
+        if object.string("op") != "punch" { lastSend = Date() }
         data.append(10)
         if let payload { data.append(payload) }
         connection.send(content: data, completion: .contentProcessed { [weak self, weak connection] error in
@@ -489,7 +653,7 @@ struct Pairing {
                             self.failed()
                             return
                         }
-                        self.expectResponse(in: self.pairingOnly ? 65 : 375)
+                        self.expectResponse(in: self.pairingOnly ? 65 : self.p2p ? 60 : 375)
                         self.onPacket?(packet)
                         if self.socket !== connection { return }
                     }

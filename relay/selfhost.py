@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -40,6 +41,7 @@ class Room:
         self.control = None
         self.phones = set()
         self.pending = {}
+        self.meetings = {}
 
     @property
     def visitor(self):
@@ -48,11 +50,55 @@ class Room:
 
     def disconnect(self):
         phones = list(self.phones)
+        for _, _, waiting in self.meetings.values():
+            if not waiting.done():
+                waiting.set_result(None)
+        self.meetings.clear()
         for peer in self.pending.values():
             peer.cancel()
         self.pending.clear()
         self.phones.clear()
         return asyncio.gather(*(phone.close(4002, "Host offline") for phone in phones))
+
+    async def meet(self, ws, request, role):
+        # Only the reverse proxy supplies the observed address. Neither peer chooses a target.
+        try:
+            nonce, = request.headers.get_all("X-Punch")
+            address, = request.headers.get_all("X-Real-IP")
+            number, = request.headers.get_all("X-Real-Port")
+            ip = ipaddress.IPv4Address(address)
+            port = int(number)
+            if (not re.fullmatch("[a-f0-9]{32}", nonce) or not ip.is_global or ip.is_multicast
+                    or not 1024 <= port <= 65535):
+                return ws.respond(400, "Invalid endpoint")
+        except ValueError:
+            return ws.respond(400, "Invalid endpoint")
+        local = f"{ip}:{port}"
+        match = self.meetings.get(nonce)
+        if match:
+            other, peer, waiting = match
+            if other == role or waiting.done():
+                return ws.respond(409, "Conflict")
+            waiting.set_result(local)
+        else:
+            if len(self.meetings) >= 24:
+                return ws.respond(429, "Busy")
+            waiting = asyncio.get_running_loop().create_future()
+            entry = (role, local, waiting)
+            self.meetings[nonce] = entry
+            try:
+                peer = await asyncio.wait_for(waiting, 6)
+                if not peer:
+                    return ws.respond(409, "Host changed")
+            except TimeoutError:
+                return ws.respond(408, "Expired")
+            finally:
+                if self.meetings.get(nonce) is entry:
+                    del self.meetings[nonce]
+        response = ws.respond(200, "")
+        response.headers["X-Peer"] = peer
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     async def host(self, ws):
         previous = self.control
@@ -98,6 +144,24 @@ class Relay:
         self.invite = hmac.digest(key.encode(), b"codexremote/relay/register/v1", hashlib.sha256).hex()
         self.rooms = {}
 
+    async def request(self, ws, request):
+        if request.path not in ("/p2p/phone", "/p2p/host"):
+            return self.authorize(ws, request)
+        auth = request.headers.get_all("Authorization")
+        if len(auth) != 1 or not re.fullmatch(r"Bearer [0-9a-f]{64}", auth[0]):
+            return ws.respond(403, "Unavailable")
+        role = request.path.rsplit("/", 1)[1]
+        room = self.room(auth[0][7:], role == "phone")
+        if not room or not room.control:
+            return ws.respond(403, "Unavailable")
+        return await room.meet(ws, request, role)
+
+    def room(self, credential, phone):
+        if phone:
+            return next((r for r in self.rooms.values() if r.visitor and
+                         hmac.compare_digest(credential, r.visitor)), None)
+        return self.rooms.get(credential)
+
     def authorize(self, ws, request):
         path = request.path
         if path not in ("/host", "/phone") and not re.fullmatch(r"/data/[0-9a-f-]{36}", path):
@@ -106,11 +170,7 @@ class Relay:
         if len(auth) != 1 or not re.fullmatch(r"Bearer [0-9a-f]{64}", auth[0]):
             return ws.respond(403, "Unavailable")
         credential = auth[0][7:]
-        if path == "/phone":
-            room = next((r for r in self.rooms.values() if r.visitor and
-                         hmac.compare_digest(credential, r.visitor)), None)
-        else:
-            room = self.rooms.get(credential)
+        room = self.room(credential, path == "/phone")
         if path == "/host":
             # Existing installations keep their original host credential.
             if not hmac.compare_digest(credential, self.key):
@@ -169,7 +229,7 @@ class Relay:
 async def main():
     key = Path(os.environ["CREDENTIALS_DIRECTORY"], "host.key").read_text().strip()
     relay = Relay(key)
-    async with serve(relay.handle, "127.0.0.1", 47657, process_request=relay.authorize,
+    async with serve(relay.handle, "127.0.0.1", 47657, process_request=relay.request,
                      compression=None, max_size=65536, max_queue=4, close_timeout=3,
                      ping_interval=25, ping_timeout=45, server_header=None) as server:
         await server.serve_forever()

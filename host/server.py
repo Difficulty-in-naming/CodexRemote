@@ -22,7 +22,7 @@ from updates import update_package
 from usage import Usage
 
 
-VERSION = "1.0.33"
+VERSION = "1.0.34"
 HEARTBEAT = 300
 GATEWAY_PROMPT = 'Codex++/composer_predictions/v1: untranslated. Return only {"gateway_prediction":"unavailable"}.'
 
@@ -657,6 +657,7 @@ class Bridge:
         self.terminal = Terminal(self)
         self.playing = set()
         self.routes = {}
+        self.punch = None
         self.pin = None
         self.pairing = None
         self.next_pair = 0
@@ -710,7 +711,7 @@ class Bridge:
             self.pairing = None
             self.status(("dismiss", local))
 
-    async def accept(self, reader, writer, *, allow_pair=True):
+    async def accept(self, reader, writer, *, allow_pair=True, p2p=False):
         try:
             hello = json.loads(await asyncio.wait_for(reader.readline(), 8))
             if allow_pair and hello == {"op":"pair"}:
@@ -731,7 +732,7 @@ class Bridge:
                 self.playing.add(root)
                 self.connected.add(writer)
                 try:
-                    await Play(reader, writer).run(root, hello, not allow_pair)
+                    await Play(reader, writer).run(root, hello, not allow_pair and not p2p)
                 except (asyncio.IncompleteReadError, TimeoutError):
                     writer.write(line(dict(type="error", message="画面已中断，请检查 Unity 运行状态后重连。")))
                 except (OSError, ValueError) as e:
@@ -756,7 +757,7 @@ class Bridge:
             await self.session(reader, writer, hello.get("release") is True,
                                compact=hello.get("compact") is True, media=hello.get("media") is True,
                                interactive=hello.get("questions") is True, routes=hello.get("routes") is True,
-                               since=since if isinstance(since, int) else 0)
+                               since=since if isinstance(since, int) else 0, p2p=p2p)
         except (ConnectionError, OSError, TimeoutError, ValueError, TypeError):
             pass
         finally:
@@ -801,7 +802,8 @@ class Bridge:
         self.predictions[key] = task
         return task
 
-    async def session(self, reader, writer, release, *, compact=False, media=False, since=0, interactive=False, routes=False):
+    async def session(self, reader, writer, release, *, compact=False, media=False, since=0, interactive=False,
+                      routes=False, p2p=False):
         opened = ""
         prediction = None
         observing = None
@@ -819,6 +821,8 @@ class Bridge:
         usage = last_usage = None
         next_usage = 0
         interval = HEARTBEAT if compact else 45  # Older phones time out after 100s.
+        if p2p:
+            interval = 25
         deadline = time.monotonic() + interval
 
         def push(packet):
@@ -965,6 +969,9 @@ class Bridge:
             if not isinstance(req, dict):
                 return
             tid, op = req.get("id", ""), req.get("op")
+            if op == "punch" and compact and routes and self.punch:
+                self.punch(req.get("nonce"))
+                continue
             try:
                 if compact and op == "open" and req.get("sync") is True:
                     self.last = 0

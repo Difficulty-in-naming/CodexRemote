@@ -889,6 +889,7 @@ private struct FilePicker: UIViewControllerRepresentable {
     @Published var progress = 0.0
     private var connection: NWConnection?
     private var relay: RelayPipe?
+    private var punch: Punch?
     private var target: URL?
     private var file: FileHandle?
     private var remaining = 0
@@ -897,49 +898,71 @@ private struct FilePicker: UIViewControllerRepresentable {
 
     func start(_ remote: Remote, key: String, preview: Bool) {
         guard let pair = remote.pair, !remote.current.isEmpty, connection == nil, player == nil, image == nil else { return }
-        guard relay == nil, download == nil else { return }
+        guard relay == nil, punch == nil, download == nil else { return }
         savingFile = key.hasPrefix("#file-")
         error = ""
         let payload: Packet = ["token":pair.token, "op":"media","key":key,"preview":preview,"id":remote.current]
-        if remote.wire.relayed {
-            let tunnel = RelayPipe()
-            relay = tunnel
-            armTimeout()
-            tunnel.start(pair.routes, ready: { [weak self, weak tunnel] port in
-                guard let self, let tunnel, self.relay === tunnel else { return }
-                self.load(pair.connection("127.0.0.1", port: port), payload: payload, key: key)
-            }, failed: { [weak self, weak tunnel] in
-                guard let self, let tunnel, self.relay === tunnel else { return }
-                self.fail()
-            })
+        if remote.wire.p2p {
+            let attempt = Punch()
+            punch = attempt
+            attempt.start(pair, via: remote.wire) { [weak self] peer in
+                self?.punch = nil
+                if let peer { self?.load(peer, payload: payload, key: key, ready: true) }
+                else { self?.loadRelay(pair, payload: payload, key: key) }
+            }
+        } else if remote.wire.relayed {
+            loadRelay(pair, payload: payload, key: key)
         } else {
             load(pair.connection(remote.wire.direct ?? pair.host), payload: payload, key: key)
         }
     }
 
-    private func load(_ peer: NWConnection, payload: Packet, key: String) {
+    private func loadRelay(_ pair: Pairing, payload: Packet, key: String) {
+        let tunnel = RelayPipe()
+        relay = tunnel
+        armTimeout()
+        tunnel.start(pair.routes, ready: { [weak self, weak tunnel] port in
+            guard let self, let tunnel, self.relay === tunnel else { return }
+            self.load(pair.connection("127.0.0.1", port: port), payload: payload, key: key)
+        }, failed: { [weak self, weak tunnel] in
+            guard let self, let tunnel, self.relay === tunnel else { return }
+            self.fail()
+        })
+    }
+
+    private func load(_ peer: NWConnection, payload: Packet, key: String, ready: Bool = false) {
         connection = peer
         let video = key.hasPrefix("#video-")
         error = ""
         progress = 0
         header.removeAll()
         remaining = 0
+        armTimeout()
+        if ready {
+            request(peer, payload, video)
+            return
+        }
         peer.stateUpdateHandler = { [weak self, weak peer] state in
             Task { @MainActor in
                 guard let self, let peer, self.connection === peer else { return }
                 switch state {
-                case .ready:
-                    guard var data = try? JSONSerialization.data(withJSONObject:payload) else { self.fail(); return }
-                    data.append(10)
-                    peer.send(content:data,completion:.contentProcessed { _ in })
-                    self.receive(peer,video:video)
+                case .ready: self.request(peer, payload, video)
                 case .failed, .waiting: self.fail()
                 default: break
                 }
             }
         }
         peer.start(queue:.main)
-        armTimeout()
+    }
+
+    private func request(_ peer: NWConnection, _ payload: Packet, _ video: Bool) {
+        guard var data = try? JSONSerialization.data(withJSONObject:payload) else {
+            fail()
+            return
+        }
+        data.append(10)
+        peer.send(content:data,completion:.contentProcessed { _ in })
+        receive(peer,video:video)
     }
 
     private func armTimeout() {
@@ -1030,6 +1053,8 @@ private struct FilePicker: UIViewControllerRepresentable {
     private func fail(_ message: String = "读取失败，点按重试") { stop(); error = message }
     func stop() {
         timeout?.cancel()
+        punch?.cancel()
+        punch = nil
         relay?.stop()
         relay = nil
         connection?.cancel()

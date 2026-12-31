@@ -53,7 +53,7 @@ def internal(tmp, key):
         with (patch.object(sys, "frozen", True, create=True), patch.object(sys, "platform", system),
               patch.object(sys, "executable", str(tmp / exe))):
             routes, link = client.routes("127.0.0.1", tmp, bridge, None, None)
-        assert routes["relayFirst"] and routes["ticket"] == link.visitor
+        assert routes["relayFirst"] and routes["ticket"] == link.visitor and routes["p2p"] == "tcp1"
         assert link.invite not in str(routes) and bridge.token not in str(routes)
         desktops.append(link)
     return desktops
@@ -69,7 +69,7 @@ async def check():
     assert first_key != second and ticket != other_ticket
     relay = Relay(key)
     assert first.invite == other_link.invite == relay.invite
-    async with serve(relay.handle, "127.0.0.1", 0, process_request=relay.authorize) as server:
+    async with serve(relay.handle, "127.0.0.1", 0, process_request=relay.request) as server:
         url = "ws://127.0.0.1:" + str(server.sockets[0].getsockname()[1])
 
         def open_socket(path, credential, visitor=ticket, invite=None):
@@ -87,6 +87,14 @@ async def check():
             except InvalidStatus as error:
                 assert error.response.status_code == status
 
+        async def meet(role, credential, port, ip="1.1.1.1"):
+            r, w = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+            w.write((f"GET /p2p/{role} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {credential}\r\n"
+                     f"X-Punch: {nonce}\r\nX-Real-IP: {ip}\r\nX-Real-Port: {port}\r\n\r\n").encode())
+            data = await r.readuntil(b"\r\n\r\n")
+            w.close()
+            return data
+
         await rejected("/phone", ticket, 403)
         await rejected("/host", ticket, 403)
         await rejected("/host", first_key, 403, secrets.token_hex(32))
@@ -101,6 +109,16 @@ async def check():
                         open_socket("/phone", ticket) as phone):
                 path = "/data/" + await host.recv()
                 other_path = "/data/" + await other.recv()
+                nonce = secrets.token_hex(16)
+                assert b"403 " in await meet("phone", first_key, 10001)
+                assert b"400 " in await meet("phone", ticket, 10001, "127.0.0.1")
+                assert b"400 " in await meet("host", first_key, 443)
+                a, b, c, d = await asyncio.gather(meet("phone", ticket, 10001), meet("host", second, 10002),
+                                                  meet("host", first_key, 10003), meet("phone", other_ticket, 10004))
+                for packet, expected in zip((a, b, c, d), (10003, 10004, 10001, 10002)):
+                    assert packet.startswith(b"HTTP/1.1 200 ")
+                    assert f"X-Peer: 1.1.1.1:{expected}\r\n".encode() in packet
+                assert not any(room.meetings for room in relay.rooms.values())
                 await rejected(path, ticket, 403)
                 await rejected(path, second, 409)
                 await rejected(other_path, first_key, 409)

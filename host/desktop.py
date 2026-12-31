@@ -298,6 +298,7 @@ class Window:
             await server.wait_closed()
 
     async def start_relay(self, ip):
+        self.bridge.punch = None
         if self.relay_task:
             self.relay_task.cancel()
             await asyncio.gather(self.relay_task, return_exceptions=True)
@@ -310,6 +311,8 @@ class Window:
             if not link:
                 status("云中继未配置")
                 return
+            if self.bridge.routes.get("p2p"):
+                self.bridge.punch = link.punch
             self.relay_task = asyncio.create_task(link.run())
         except Exception:
             status("云中继配置不可用，请重新部署")

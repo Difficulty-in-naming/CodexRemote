@@ -539,7 +539,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
             }
             return
         case "ready":
-            route = wire.relayed ? "云中继" : "直连"
+            route = wire.p2p ? "P2P 直连" : wire.relayed ? "云中继" : "直连"
             if active, let pair { wire.probeDirect(pair) }
             compact = true
             if active { sync() }

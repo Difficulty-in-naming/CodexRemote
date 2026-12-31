@@ -237,7 +237,7 @@ struct HomeView: View {
         .sheet(isPresented:$settings) { SettingsView() }
         .sheet(isPresented:$computers) { ComputerPicker() }
         .sheet(isPresented:$terminal) {
-            if let pair = remote.pair { TerminalView(pair:pair,thread:remote.current) }
+            if let pair = remote.pair { TerminalView(pair:pair,thread:remote.current,chat:remote.wire) }
         }
         .sheet(isPresented:$projects) { projectPicker }
         .sheet(isPresented:Binding(get:{ selected != nil },set:{ if !$0 { selected = nil } })) {

@@ -115,7 +115,7 @@ struct GamePlay: View {
         }.font(.callout).foregroundStyle(Color.ink).padding(12)
     }
 
-    private func connect(_ start: Bool) { session.connect(pair,thread:thread,start:start) }
+    private func connect(_ start: Bool) { session.connect(pair,thread:thread,start:start,chat:remote.wire) }
 }
 
 struct PlayNoteEditor: View {
@@ -316,7 +316,7 @@ private struct GameSurface: UIViewRepresentable {
     private var ack = 0
     private var fallback: (() -> Void)?
 
-    func connect(_ pair: Pairing, thread: String, start: Bool) {
+    func connect(_ pair: Pairing, thread: String, start: Bool, chat: Connection) {
         stop()
         status = start ? "正在检查 Unity…" : "连接 Unity…"
         retry = false
@@ -327,7 +327,7 @@ private struct GameSurface: UIViewRepresentable {
         format = nil
         ack = 0
         seq = 0
-        fallback = { [weak self] in self?.connect(pair,thread:thread,start:false) }
+        fallback = { [weak self] in self?.connect(pair,thread:thread,start:false,chat:chat) }
         surface.isMultipleTouchEnabled = true
         surface.input = { [weak self] phase,id,x,y in
             guard let self, !self.paused else { return }
@@ -336,7 +336,7 @@ private struct GameSurface: UIViewRepresentable {
         }
         wire.onDisconnect = { [weak self] _ in self?.failed("试玩已断开") }
         wire.onStream = { [weak self] data in self?.receive(data) }
-        wire.start(pair,hello:["op":"play","token":pair.token,"id":thread,"hevc":hevc,"start":start])
+        wire.start(pair,hello:["op":"play","token":pair.token,"id":thread,"hevc":hevc,"start":start], via:chat)
     }
 
     func stop() {

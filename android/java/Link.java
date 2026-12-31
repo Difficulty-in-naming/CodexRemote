@@ -42,6 +42,8 @@ public class Link extends Service {
     private volatile long lastSend;
     private Network network;
     private SSLSocket preferred;
+    private volatile SSLSocket punched;
+    private long nextPunch;
     private String proven="";
     private long lastUpgrade;
     private int successes;
@@ -124,8 +126,49 @@ public class Link extends Service {
                 } catch (Exception unavailable) { /* Try the next paired private address. */ }
             }
             handler.post(()->{
-                if (socket==current) probeSoon(false);
+                if (socket!=current) return;
+                probeSoon(false);
+                if ("tcp1".equals(routes.optString("p2p")) && SystemClock.elapsedRealtime()>=nextPunch)
+                    handler.postDelayed(()->probePeer(current,pair[3]),2600);
             });
+        });
+    }
+
+    private SSLSocket punch(SSLSocket current,String pin) throws Exception {
+        String nonce=java.util.UUID.randomUUID().toString().replace("-","");
+        JSONObject route=routes;
+        sender.execute(()->{
+            if (current!=socket || current.isClosed()) return;
+            try {
+                write(current,Views.obj("op","punch","nonce",nonce).toString());
+            } catch (IOException lost) {
+                close(current);
+            }
+        });
+        return Punch.open(route,pin,nonce);
+    }
+
+    private void probePeer(SSLSocket current,String pin) {
+        if (socket!=current || !foreground() || current.isClosed() || SystemClock.elapsedRealtime()<nextPunch) return;
+        nextPunch=SystemClock.elapsedRealtime()+60000;
+        dialer.execute(()->{
+            SSLSocket candidate;
+            try {
+                candidate=punch(current,pin);
+            } catch (Exception unavailable) {
+                return;
+            }
+            synchronized (reconnect) {
+                long now=SystemClock.elapsedRealtime();
+                if (socket==current && foreground() && !current.isClosed() && preferred==null && now-lastSend>2500) {
+                    punched=candidate;
+                    preferred=candidate;
+                    lastUpgrade=now;
+                    close(current);
+                    return;
+                }
+            }
+            close(candidate);
         });
     }
 
@@ -191,6 +234,8 @@ public class Link extends Service {
             code=null;
             close(preferred);
             preferred=null;
+            punched=null;
+            nextPunch=0;
             close(socket);
             socket=null;
             catalog=null;
@@ -447,6 +492,13 @@ public class Link extends Service {
         else {
             // A cable can be connected after the chat was opened.
             s="play".equals(request.optString("op")) ? tryUsb(parts[3]) : null;
+            if (s==null && current==punched) {
+                try {
+                    s=punch(current,parts[3]);
+                } catch (Exception unavailable) {
+                    s=Relay.open(routes,parts[3]);
+                }
+            }
             if (s==null) s=relayed(current) ? Relay.open(routes,parts[3])
                     : tls(this,current.getInetAddress().getHostAddress(),47653,parts[3],false);
         }
@@ -568,11 +620,12 @@ public class Link extends Service {
                     catalog = null;
                     playHost=initial.optBoolean("play");
                     compact = "ready".equals(initial.optString("type"));
-                    s.setSoTimeout(compact ? 375000 : 100000);
+                    s.setSoTimeout(s==punched ? 60000 : compact ? 375000 : 100000);
                     socket = s;
                     directError=relayError=sessionError="-";
                     retry = 1;
-                    path=usb(s)?"USB 直连":relayed(s)?"云中继":s.getInetAddress().getHostAddress().equals(parts[1])?"直连":"备用地址直连";
+                    path=s==punched?"P2P 直连":usb(s)?"USB 直连":relayed(s)?"云中继":
+                            s.getInetAddress().getHostAddress().equals(parts[1])?"直连":"备用地址直连";
                     state("已连接电脑 · "+path);
                     if (compact) {
                         if (foreground()) event("{\"type\":\"ready\"}");

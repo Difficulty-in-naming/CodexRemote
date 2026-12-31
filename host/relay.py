@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -60,7 +61,44 @@ def routes(ip, store, bridge, context, status):
         return direct, None
     link = Relay(bridge, context, config, status)
     first = not link.url.lower().endswith(".workers.dev")
+    if first:
+        direct["p2p"] = "tcp1"
     return dict(direct, url=link.url, ticket=link.visitor, relayFirst=first), link
+
+
+def reusable():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if sys.platform == "darwin":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    return sock
+
+
+async def rendezvous(host, authorization, nonce):
+    loop = asyncio.get_running_loop()
+    sock = reusable()
+    try:
+        await loop.sock_connect(sock, (host, 443))
+        local = sock.getsockname()
+        reader, writer = await asyncio.open_connection(sock=sock, ssl=True, server_hostname=host, limit=8192)
+    except BaseException:
+        sock.close()
+        raise
+    try:
+        writer.write((f"GET /p2p/host HTTP/1.1\r\nHost: {host}\r\nAuthorization: {authorization}\r\n"
+                      f"X-Punch: {nonce}\r\nConnection: close\r\n\r\n").encode("ascii"))
+        headers = await reader.readuntil(b"\r\n\r\n")
+        match = re.search(rb"(?im)^X-Peer: ([0-9.]+):([0-9]{4,5})\r$", headers)
+        if not headers.startswith(b"HTTP/1.1 200 ") or not match:
+            raise ValueError("No peer")
+        ip = ipaddress.IPv4Address(match[1].decode("ascii"))
+        port = int(match[2])
+        if not ip.is_global or ip.is_multicast or not 1024 <= port <= 65535:
+            raise ValueError("Invalid endpoint")
+        return local, (str(ip), port)
+    finally:
+        writer.close()
 
 
 class Relay:
@@ -68,6 +106,7 @@ class Relay:
         self.bridge, self.context, self.status = bridge, context, status
         self.url = config["url"]
         self.invite = config.get("invite")
+        self.attempts = set()
         if self.invite:
             key = hmac.digest(bridge.token.encode(), b"codexremote/relay/desktop/v1", hashlib.sha256).hex()
         else:
@@ -75,6 +114,44 @@ class Relay:
         self.headers = {"Authorization": "Bearer " + key}
         # This separate capability permits relay access only. Revoking the pairing changes it too.
         self.visitor = hmac.digest(bridge.token.encode(), b"codexremote/relay/visitor/v1", hashlib.sha256).hex()
+
+    def punch(self, nonce):
+        if not isinstance(nonce, str) or not re.fullmatch("[a-f0-9]{32}", nonce) or len(self.attempts) >= 8:
+            return
+        task = asyncio.create_task(self.connect_peer(nonce))
+        self.attempts.add(task)
+        task.add_done_callback(self.attempts.discard)
+
+    async def connect_peer(self, nonce):
+        async def accept(reader, writer):
+            await self.bridge.accept(reader, writer, allow_pair=False, p2p=True)
+
+        try:
+            async with asyncio.timeout(14):
+                local, peer = await rendezvous(self.url[6:], self.headers["Authorization"], nonce)
+                loop = asyncio.get_running_loop()
+                # A fast SYN can reach the other NAT before its outbound mapping exists.
+                for delay in (0, 0.25, 0.6):
+                    await asyncio.sleep(delay)
+                    sock = reusable()
+                    try:
+                        sock.bind(local)
+                        try:
+                            await loop.sock_connect(sock, peer)
+                        except ConnectionRefusedError:
+                            sock.close()
+                            continue
+                        # Both ends connect out, but the desktop still serves its pinned TLS identity.
+                        reader = asyncio.StreamReader(limit=128*1024)
+                        await loop.connect_accepted_socket(
+                            lambda: asyncio.StreamReaderProtocol(reader, accept), sock,
+                            ssl=self.context, ssl_handshake_timeout=5)
+                        return
+                    except BaseException:
+                        sock.close()
+                        raise
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            return
 
     async def run(self):
         async def accept(reader, writer):
@@ -102,9 +179,10 @@ class Relay:
                 except (OSError, WebSocketException, TimeoutError):
                     pass
                 finally:
-                    for task in streams:
+                    pending = streams | self.attempts
+                    for task in pending:
                         task.cancel()
-                    await asyncio.gather(*streams, return_exceptions=True)
+                    await asyncio.gather(*pending, return_exceptions=True)
                 self.status("云中继重连中，直连可用")
                 await asyncio.sleep(delay)
                 delay = min(60, delay*2)

@@ -5,12 +5,14 @@ import json
 import hashlib
 import os
 import queue
+import socket
 import ssl
 import sys
 import tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "host"))
 import desktop
+import relay
 from desktop import Bridge, identity
 from history import document_links, read_document
 from server import line, tail_delta, HEARTBEAT
@@ -73,6 +75,33 @@ def attachments(tmp):
             continue
         raise AssertionError(path)
     print("OK: mixed media offsets, thumbnail decoding and local file boundaries")
+
+
+async def peer_session(bridge, tls, client):
+    # Isolate the NAT mapping from the real outbound TCP, pinned TLS and chat protocol.
+    loop = asyncio.get_running_loop()
+    config = dict(url="wss://example.invalid", key=os.urandom(32).hex())
+    link = relay.Relay(bridge, tls, config, None)
+    with socket.socket() as phone:
+        phone.bind(("127.0.0.1", 0))
+        phone.listen()
+        phone.setblocking(False)
+        with socket.socket() as bound:
+            bound.bind(("127.0.0.1", 0))
+            local = bound.getsockname()
+        with patch.object(relay, "rendezvous", return_value=(local, phone.getsockname())):
+            link.punch(os.urandom(16).hex())
+            raw, source = await asyncio.wait_for(loop.sock_accept(phone), 3)
+            assert source == local
+            r, w = await asyncio.open_connection(sock=raw, ssl=client, server_hostname="Codex Remote", limit=8*1024*1024)
+            w.write(line(dict(token=bridge.token, compact=True, routes=True)))
+            assert json.loads(await r.readline())["type"] == "ready"
+            assert json.loads(await r.readline())["type"] == "routes"
+            w.write(line(dict(op="open", id="", sync=True)))
+            assert json.loads(await r.readline())["type"] == "list"
+            w.close()
+            await w.wait_closed()
+    print("OK: P2P source port, outbound TLS server, pinned phone and chat list")
 
 
 async def handover(tmp, bridge, tls, client, port, old):
@@ -413,6 +442,7 @@ async def check(tmp):
         await ip_pair(port, client, bridge)
         await terminal_session(port, client, bridge)
         await compact_sync(port, client, bridge)
+        await peer_session(bridge, tls, client)
         await handover(tmp, bridge, tls, client, port, srv)
     await bridge.codex.close()
     # Run protocol fixtures on a separate listener after the real app server has exited.
