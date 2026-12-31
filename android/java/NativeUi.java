@@ -64,7 +64,7 @@ final class NativeUi extends Views {
         center.addView(mark,dp(72),dp(72));
         space(center,24);
         center.addView(title("连接电脑",24));
-        TextView note=text("打开电脑上的「Codex 远程连接」\n普通配对码需要同一局域网或私人 VPN",14,MUTED);
+        TextView note=text("打开电脑上的「Codex 远程连接」\n用移动数据也能扫「跨网二维码」",14,MUTED);
         note.setGravity(Gravity.CENTER);
         note.setLineSpacing(dp(5),1.1f);
         put(center,note,16);

@@ -610,7 +610,7 @@ public class Link extends Service {
             synchronized (reconnect) {
                 if (worker!=Thread.currentThread()) return;
                 if (preferred!=null) continue;
-                state(routes.has("url")?"电脑未连接，正在重试…":"尚未同步中继，请先与电脑连接同一 Wi-Fi");
+                state(routes.has("url")?"电脑未连接，正在重试…":"直连失败，跨网请扫电脑上的「跨网二维码」");
                 int delay = Math.min(foreground() ? 24 : 300, retry);
                 try { reconnect.wait(delay * 1000L); } catch (InterruptedException ex) { return; }
                 retry = delay * 2;

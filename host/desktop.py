@@ -180,7 +180,7 @@ class Window:
             return t
         label("", 4)
         label("连接手机", 17)
-        label("用手机扫码，或输入下方地址请求配对", 10, "#bbbbbb")
+        self.scan_hint = label("正在准备配对码…", 10, "#bbbbbb")
         self.ip = ttk.Combobox(root, values=ips, state="readonly", justify="center", width=29)
         self.address_file = self.store / "address.txt"
         last = self.address_file.read_text().strip() if self.address_file.exists() else None
@@ -204,7 +204,7 @@ class Window:
         self.qr = tk.Label(root, bd=0, bg="white")
         self.qr.pack()
         self.legacy = tk.BooleanVar()
-        self.compatibility = tk.Checkbutton(root, text="旧版手机配对码", variable=self.legacy,
+        self.compatibility = tk.Checkbutton(root, text="旧版手机配对码（仅直连）", variable=self.legacy,
                                             command=self.show_code, bg="#141414", fg="white",
                                             activebackground="#141414", activeforeground="white",
                                             selectcolor="#303030")
@@ -398,6 +398,7 @@ class Window:
         self.extra.configure(state="disabled")
         self.copy_button.configure(state="disabled")
         self.compatibility.pack_forget()
+        self.scan_hint.configure(text="正在准备配对码…")
         self.qr.configure(image="")
         self.status.configure(text="准备连接…")
         asyncio.run_coroutine_threadsafe(self.bind(self.ip.get()), self.loop)
@@ -437,11 +438,15 @@ class Window:
 
     def show_code(self):
         ip = self.ip.get()
-        self.code = f"CR1:{ip}:{PORT}:{self.pin}:{self.token}"
         routes = self.bridge.routes
-        if routes.get("relayFirst") and not self.legacy.get():
+        # First contact needs the relay address even when later connections prefer direct.
+        if routes.get("url") and not self.legacy.get():
             host = routes["url"].removeprefix("wss://")
             self.code = f"CR2:{ip}:{PORT}:{self.pin}:{self.token}:{host}:{routes['ticket']}"
+            self.scan_hint.configure(text="跨网二维码 · 云中继就绪后可用移动数据扫码")
+        else:
+            self.code = f"CR1:{ip}:{PORT}:{self.pin}:{self.token}"
+            self.scan_hint.configure(text="直连二维码 · 需同一局域网、私人 VPN 或 USB")
         qr = qrcode.QRCode(border=4)
         qr.add_data(self.code)
         matrix = qr.get_matrix()
@@ -551,7 +556,7 @@ class Window:
                 self.terminal_button.configure(state="normal")
                 if self.link_button.cget("text") == "联动打开 Codex":
                     self.link_button.configure(state="normal")
-                if self.bridge.routes.get("relayFirst"):
+                if self.bridge.routes.get("url"):
                     self.compatibility.pack(before=self.status)
                 self.show_code()
                 if self.extra.get() != "关闭":
@@ -601,16 +606,21 @@ if __name__ == "__main__":
             _, window.pin, window.token = identity(Path(d))
             window.ip = tk.StringVar(value="127.0.0.1")
             window.qr = tk.Label(root)
+            window.scan_hint = tk.Label(root)
+            window.legacy = tk.BooleanVar()
             window.show_code()
             assert window.image.width() > 0
-            window.legacy = tk.BooleanVar()
+            assert window.code == f"CR1:127.0.0.1:{PORT}:{window.pin}:{window.token}"
             ticket = secrets.token_hex(32)
-            window.bridge.routes = dict(url="wss://example.invalid", ticket=ticket, relayFirst=True)
-            window.show_code()
-            assert window.code == f"CR2:127.0.0.1:{PORT}:{window.pin}:{window.token}:example.invalid:{ticket}"
+            for first in (False, True):
+                window.bridge.routes = dict(url="wss://example.invalid", ticket=ticket, relayFirst=first)
+                window.show_code()
+                assert window.code == f"CR2:127.0.0.1:{PORT}:{window.pin}:{window.token}:example.invalid:{ticket}"
+                assert "跨网二维码" in window.scan_hint.cget("text")
             window.legacy.set(True)
             window.show_code()
             assert window.code == f"CR1:127.0.0.1:{PORT}:{window.pin}:{window.token}"
+            assert "直连二维码" in window.scan_hint.cget("text")
         root.destroy()
         sys.exit(0)
     automatic = "--autostart" in sys.argv

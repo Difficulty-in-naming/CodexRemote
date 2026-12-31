@@ -83,7 +83,7 @@ struct PairView: View {
                         .frame(width:72,height:72).background(Color.ink,in:RoundedRectangle(cornerRadius:16))
                         .accessibilityHidden(true)
                     Text("连接电脑").font(.system(size:24,weight:.bold)).padding(.top,24)
-                    Text("打开电脑上的「Codex 远程连接」\n普通配对码需要同一局域网或私人 VPN")
+                    Text("打开电脑上的「Codex 远程连接」\n用移动数据也能扫「跨网二维码」")
                         .font(.system(size:14)).multilineTextAlignment(.center).lineSpacing(5)
                         .foregroundStyle(Color.muted).padding(.top,16).padding(.bottom,32)
                     if DataScannerViewController.isSupported {

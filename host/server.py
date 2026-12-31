@@ -22,7 +22,7 @@ from updates import update_package
 from usage import Usage
 
 
-VERSION = "1.0.32"
+VERSION = "1.0.33"
 HEARTBEAT = 300
 GATEWAY_PROMPT = 'Codex++/composer_predictions/v1: untranslated. Return only {"gateway_prediction":"unavailable"}.'
 
