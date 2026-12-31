@@ -65,7 +65,7 @@ public class Scan extends Activity implements TextureView.SurfaceTextureListener
                 PlanarYUVLuminanceSource src=new PlanarYUVLuminanceSource(data,s.width,s.height,0,0,s.width,s.height,false);
                 try {
                     String code=decoder.decode(new BinaryBitmap(new HybridBinarizer(src))).getText();
-                    if(code.matches(Link.PAIR)){
+                    if(code.matches(Computers.PAIR)){
                         setResult(RESULT_OK,new Intent().putExtra("code",code));
                         finish();
                     }

@@ -11,13 +11,29 @@ struct Pairing {
     let fingerprint: Data
     let token: String
     let scope: String
+    let address: String
+    private let bootstrap: Packet?
+    private var code: String { "CR1:\(address):47653:\(scope):\(token)" }
+    var label: String {
+        let name = routes.string("name")
+        return name.isEmpty ? address : name
+    }
 
     init?(_ text: String) {
         let parts = text.components(separatedBy: ":")
-        guard parts.count == 5, parts[0] == "CR1", parts[2] == "47653",
-              let ip = IPv4Address(parts[1]), parts[3].count == 43, parts[4].count == 43,
+        if parts.count == 7, parts[0] == "CR2" {
+            guard parts[5].range(of: "^[a-zA-Z0-9.-]{1,253}$", options: .regularExpression) != nil,
+                  parts[6].range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
+            bootstrap = ["url": "wss://" + parts[5], "ticket": parts[6], "relayFirst": true]
+        } else {
+            guard parts.count == 5, parts[0] == "CR1" else { return nil }
+            bootstrap = nil
+        }
+        guard parts[2] == "47653", let ip = IPv4Address(parts[1]), parts[3].count == 43,
+              parts[4].range(of: "^[a-zA-Z0-9_-]{43}$", options: .regularExpression) != nil,
               let pin = Data(base64Encoded: parts[3].replacingOccurrences(of: "-", with: "+")
                 .replacingOccurrences(of: "_", with: "/") + "="), pin.count == 32 else { return nil }
+        address = parts[1]
         host = .ipv4(ip)
         fingerprint = pin
         token = parts[4]
@@ -47,29 +63,40 @@ struct Pairing {
         return NWConnection(host: host, port: port, using: NWParameters(tls: tls, tcp: .init()))
     }
 
-    static func load() -> Pairing? {
-        guard let data = loadData(query), let code = String(data: data, encoding: .utf8) else { return nil }
-        return Pairing(code)
+    // The first entry is active. A legacy keychain item contains just one plain CR1 code.
+    static func saved() -> [Pairing]? {
+        var q = query
+        q[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        if let text = String(data: data, encoding: .utf8), let old = Pairing(text) { return [old] }
+        guard let codes = try? JSONDecoder().decode([String].self, from: data) else { return nil }
+        let pairs = codes.compactMap { Pairing($0) }
+        return pairs.count == codes.count ? pairs : nil
     }
 
-    private static var routeQuery: Packet {
+    private static func item(_ account: String) -> Packet {
         var q = query
-        q[kSecAttrAccount as String] = "routes"
+        q[kSecAttrAccount as String] = account
         return q
     }
 
-    var routes: Packet {
-        guard let data = Self.loadData(Self.routeQuery),
+    private func readRoutes(_ account: String) -> Packet? {
+        guard let data = Self.loadData(Self.item(account)),
               let value = try? JSONSerialization.jsonObject(with: data) as? Packet,
-              value.string("scope") == scope else { return [:] }
+              value.string("scope") == scope else { return nil }
         return value
     }
+
+    var routes: Packet { readRoutes("routes:" + scope) ?? readRoutes("routes") ?? [:] }
 
     func remember(_ packet: Packet) -> Bool {
         var value = packet
         value["scope"] = scope
         guard let data = try? JSONSerialization.data(withJSONObject: value) else { return false }
-        return Self.store(data, in: Self.routeQuery)
+        return Self.store(data, in: Self.item("routes:" + scope))
     }
 
     private static func loadData(_ query: Packet) -> Data? {
@@ -80,13 +107,19 @@ struct Pairing {
         return result as? Data
     }
 
-    static func save(_ code: String) -> Bool { store(Data(code.utf8), in: query) }
-
-    private var terminalItem: Packet {
-        var item = Self.query
-        item[kSecAttrAccount as String] = "terminal:" + scope
-        return item
+    private static func write(_ pairs: [Pairing]) -> Bool {
+        if pairs.isEmpty { return remove(query) }
+        guard let data = try? JSONEncoder().encode(pairs.map(\.code)) else { return false }
+        return store(data, in: query)
     }
+
+    func select() -> Bool {
+        guard let pairs = Self.saved() else { return false }
+        if let bootstrap, !remember(bootstrap) { return false }
+        return Self.write([self] + pairs.filter { $0.scope != scope })
+    }
+
+    private var terminalItem: Packet { Self.item("terminal:" + scope) }
 
     func terminalAccess() -> String? {
         if let data = Self.loadData(terminalItem) { return String(data:data,encoding:.utf8) }
@@ -104,15 +137,16 @@ struct Pairing {
         return status == errSecSuccess
     }
 
-    static func forget() -> Bool {
-        if let pair = load() {
-            let result = SecItemDelete(pair.terminalItem as CFDictionary)
-            guard result == errSecSuccess || result == errSecItemNotFound else { return false }
-        }
-        let cleared = SecItemDelete(routeQuery as CFDictionary)
-        guard cleared == errSecSuccess || cleared == errSecItemNotFound else { return false }
-        let status = SecItemDelete(query as CFDictionary)
+    private static func remove(_ item: Packet) -> Bool {
+        let status = SecItemDelete(item as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    func forget() -> Bool {
+        guard let pairs = Self.saved(), Self.remove(terminalItem),
+              Self.remove(Self.item("routes:" + scope)) else { return false }
+        if readRoutes("routes") != nil, !Self.remove(Self.item("routes")) { return false }
+        return Self.write(pairs.filter { $0.scope != scope })
     }
 }
 
@@ -217,7 +251,8 @@ struct Pairing {
     var pairingOnly = false
     var onDisconnect: ((String) -> Void)?
     private var candidates: [NWConnection] = []
-    private var relayDelay: Task<Void, Never>?
+    private var fallbackDelay: Task<Void, Never>?
+    private var fallback: (() -> Void)?
     private var relay: RelayPipe?
     private var probe: Task<Void, Never>?
     private var checking: NWConnection?
@@ -241,19 +276,39 @@ struct Pairing {
     func start(_ pair: Pairing, hello: Packet? = nil) {
         stop()
         initial = hello
-        for ip in addresses(pair) { attempt(pair.connection(ip), pair, ip) }
-        if !pair.routes.string("url").isEmpty {
-            relayDelay = Task { [weak self] in
+        let routes = pair.routes
+        if routes.string("url").isEmpty {
+            openDirect(pair)
+        } else {
+            if routes["relayFirst"] as? Bool == true && hello == nil {
+                fallback = { [weak self] in self?.openDirect(pair) }
+                openRelay(pair)
+            } else {
+                fallback = { [weak self] in self?.openRelay(pair) }
+                openDirect(pair)
+            }
+            fallbackDelay = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
-                if !Task.isCancelled { self?.openRelay(pair) }
+                if !Task.isCancelled { self?.tryFallback() }
             }
         }
         expectResponse(in: 20)
     }
 
+    private func openDirect(_ pair: Pairing) {
+        for ip in addresses(pair) { attempt(pair.connection(ip), pair, ip) }
+    }
+
+    private func tryFallback() {
+        if let next = fallback {
+            fallback = nil
+            next()
+        } else if candidates.isEmpty && relay == nil {
+            failed()
+        }
+    }
+
     private func openRelay(_ pair: Pairing) {
-        relayDelay?.cancel()
-        relayDelay = nil
         let tunnel = RelayPipe()
         relay = tunnel
         tunnel.start(pair.routes, ready: { [weak self, weak tunnel] port in
@@ -263,7 +318,7 @@ struct Pairing {
             guard let self, let tunnel, self.relay === tunnel else { return }
             tunnel.stop()
             self.relay = nil
-            if self.candidates.isEmpty { self.failed() }
+            self.tryFallback()
         })
     }
 
@@ -289,10 +344,7 @@ struct Pairing {
                     self.candidates.removeAll { $0 === peer }
                     peer.cancel()
                     if ip == nil { self.relay?.stop(); self.relay = nil }
-                    if self.candidates.isEmpty {
-                        if self.relayDelay != nil { self.openRelay(pair) }
-                        else if self.relay == nil { self.failed() }
-                    }
+                    if self.candidates.isEmpty { self.tryFallback() }
                 default: break
                 }
             }
@@ -301,8 +353,8 @@ struct Pairing {
     }
 
     private func adopt(_ peer: NWConnection, _ pair: Pairing, _ ip: NWEndpoint.Host?) {
-        relayDelay?.cancel()
-        relayDelay = nil
+        fallbackDelay?.cancel()
+        fallback = nil
         for other in candidates where other !== peer { other.cancel() }
         candidates.removeAll()
         pauseProbes()
@@ -325,13 +377,15 @@ struct Pairing {
         checking = nil
     }
 
-    func probeDirect(_ pair: Pairing, successes: Int = 0, index: Int = 0) {
+    func probeDirect(_ pair: Pairing, successes: Int = 0, index: Int = 0, immediate: Bool = false) {
         pauseProbes()
         guard relayed else { return }
         let ips = addresses(pair)
         let ip = ips[index % ips.count]
         probe = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: successes > 0 ? 5_000_000_000 : 15_000_000_000)
+            if !immediate {
+                try? await Task.sleep(nanoseconds: successes > 0 ? 5_000_000_000 : 15_000_000_000)
+            }
             guard !Task.isCancelled, let self, self.relayed else { return }
             let peer = pair.connection(ip)
             self.checking = peer
@@ -383,8 +437,8 @@ struct Pairing {
     func stop() {
         initial = nil
         pauseProbes()
-        relayDelay?.cancel()
-        relayDelay = nil
+        fallbackDelay?.cancel()
+        fallback = nil
         for peer in candidates { peer.cancel() }
         candidates.removeAll()
         relay?.stop()

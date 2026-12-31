@@ -20,7 +20,8 @@ with ZipFile(apk) as z:
                   "有问题待回答", "全部跳过", "answers", "questionNotice", "mobileStarted", "远程终端", "连接与更新",
                   "正在检查 Unity…", "显示工具栏", "收起工具栏", "截图标注", "撤销", "放入草稿",
                   "暂存继续", "暂存", "这里想怎么改？", "轻点放标签，点标签写说明，拖动涂鸦",
-                  "恢复默认", "下一步预测", "复制深度链接", "填入预测，不发送", "从 GitHub 检查更新"):
+                  "恢复默认", "下一步预测", "复制深度链接", "填入预测，不发送", "从 GitHub 检查更新",
+                  "切换电脑", "添加电脑", "移除当前电脑", "relayFirst", "云中继", "CR2"):
         assert label.encode() in dex and label in swift, label
     java = (root/"android/java/NativeUi.java").read_text(encoding="utf-8")
     assert re.search(r"PAGE_SIZE\s*=\s*20\b", java) and re.search(r"pageSize\s*=\s*20\b", swift)

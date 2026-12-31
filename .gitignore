@@ -25,5 +25,6 @@ xcuserdata/
 .wrangler/
 .dev.vars*
 relay.json
+internal-relay.json
 node_modules/
 /work/image-prepare-cache/

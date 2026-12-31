@@ -166,7 +166,7 @@ class Window:
         self.adb = shutil.which("adb")
         self.usb_task = None
         ips = addresses()
-        if not ips and self.adb:
+        if not ips and (self.adb or relay.bundled_profile() or (self.store / "relay.json").exists()):
             ips = ["127.0.0.1"]
         if not ips:
             raise ValueError("请先连接局域网或私人 VPN，再打开连接程序。")
@@ -203,6 +203,11 @@ class Window:
         self.request = None
         self.qr = tk.Label(root, bd=0, bg="white")
         self.qr.pack()
+        self.legacy = tk.BooleanVar()
+        self.compatibility = tk.Checkbutton(root, text="旧版手机配对码", variable=self.legacy,
+                                            command=self.show_code, bg="#141414", fg="white",
+                                            activebackground="#141414", activeforeground="white",
+                                            selectcolor="#303030")
         self.status = label("准备连接…", 11, "#86d9ae")
         label("配对码可控制本机 Codex，请勿分享", 10, "#bbbbbb")
         self.terminal_status = label("手机终端已关闭", 10, "#bbbbbb")
@@ -301,12 +306,10 @@ class Window:
         def status(text):
             self.messages.put(("relay", text))
         try:
-            config = relay.configuration(self.store)
-            if not config:
+            self.bridge.routes, link = relay.routes(ip, self.store, self.bridge, self.ctx, status)
+            if not link:
                 status("云中继未配置")
                 return
-            link = relay.Relay(self.bridge, self.ctx, config, status)
-            self.bridge.routes = dict(self.bridge.routes, url=link.url, ticket=link.visitor)
             self.relay_task = asyncio.create_task(link.run())
         except Exception:
             status("云中继配置不可用，请重新部署")
@@ -391,7 +394,11 @@ class Window:
             self.run()
 
     def run(self):
-        self.show_code()
+        self.ip.configure(state="disabled")
+        self.extra.configure(state="disabled")
+        self.copy_button.configure(state="disabled")
+        self.compatibility.pack_forget()
+        self.qr.configure(image="")
         self.status.configure(text="准备连接…")
         asyncio.run_coroutine_threadsafe(self.bind(self.ip.get()), self.loop)
 
@@ -431,6 +438,10 @@ class Window:
     def show_code(self):
         ip = self.ip.get()
         self.code = f"CR1:{ip}:{PORT}:{self.pin}:{self.token}"
+        routes = self.bridge.routes
+        if routes.get("relayFirst") and not self.legacy.get():
+            host = routes["url"].removeprefix("wss://")
+            self.code = f"CR2:{ip}:{PORT}:{self.pin}:{self.token}:{host}:{routes['ticket']}"
         qr = qrcode.QRCode(border=4)
         qr.add_data(self.code)
         matrix = qr.get_matrix()
@@ -494,6 +505,7 @@ class Window:
             if not self.bridge.connected:
                 self.messages.put("等待手机连接")
         except Exception as err:
+            self.messages.put(("bind_failed",))
             self.messages.put(str(err)[:80])
 
     def poll(self):
@@ -525,6 +537,8 @@ class Window:
                 elif message[0] == "dismiss" and self.request and self.request[0] is message[1]:
                     self.request[1].destroy()
                     self.request = None
+                elif message[0] == "bind_failed":
+                    self.ip.configure(state="readonly")
                 elif message[0] == "extra":
                     self.extra.configure(state="readonly")
                     if message[1]:
@@ -537,6 +551,8 @@ class Window:
                 self.terminal_button.configure(state="normal")
                 if self.link_button.cget("text") == "联动打开 Codex":
                     self.link_button.configure(state="normal")
+                if self.bridge.routes.get("relayFirst"):
+                    self.compatibility.pack(before=self.status)
                 self.show_code()
                 if self.extra.get() != "关闭":
                     self.listen_extra()
@@ -580,11 +596,21 @@ if __name__ == "__main__":
         root.withdraw()
         with tempfile.TemporaryDirectory() as d:
             window = Window.__new__(Window)
+            from types import SimpleNamespace
+            window.bridge = SimpleNamespace(routes={})
             _, window.pin, window.token = identity(Path(d))
             window.ip = tk.StringVar(value="127.0.0.1")
             window.qr = tk.Label(root)
             window.show_code()
             assert window.image.width() > 0
+            window.legacy = tk.BooleanVar()
+            ticket = secrets.token_hex(32)
+            window.bridge.routes = dict(url="wss://example.invalid", ticket=ticket, relayFirst=True)
+            window.show_code()
+            assert window.code == f"CR2:127.0.0.1:{PORT}:{window.pin}:{window.token}:example.invalid:{ticket}"
+            window.legacy.set(True)
+            window.show_code()
+            assert window.code == f"CR1:127.0.0.1:{PORT}:{window.pin}:{window.token}"
         root.destroy()
         sys.exit(0)
     automatic = "--autostart" in sys.argv

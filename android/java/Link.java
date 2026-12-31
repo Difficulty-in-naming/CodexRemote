@@ -19,9 +19,7 @@ import javax.net.ssl.*;
 import org.json.*;
 
 public class Link extends Service {
-    static final String PREF = "pairing";
     private static final int USB_PORT=47655;
-    static final String PAIR = "CR1:(?:[0-9]{1,3}\\.){3}[0-9]{1,3}:47653:[A-Za-z0-9_-]{43}:[A-Za-z0-9_-]{43}";
     static volatile Link instance;
     static volatile Main screen;
     static volatile String visible = "";
@@ -36,7 +34,7 @@ public class Link extends Service {
     private final Object reconnect = new Object();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable syncTimeout = () -> close(socket);
-    private Thread worker;
+    private volatile Thread worker;
     private volatile String code;
     private final ExecutorService dialer=Executors.newCachedThreadPool();
     private volatile JSONObject routes=new JSONObject();
@@ -158,20 +156,21 @@ public class Link extends Service {
         notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel("watch","电脑连接",NotificationManager.IMPORTANCE_LOW));
         alerts = new Alerts(this);
-        prefs = getSharedPreferences(PREF, 0);
         instance = this;
         startForeground(1, ongoing());
         getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(changes,handler);
     }
 
     public int onStartCommand(Intent i, int flags, int startId) {
-        String next = prefs.getString("code","");
+        SharedPreferences selected=new Computers(this).current();
+        String next = selected.getString("code","");
         if ("disconnect".equals(i == null ? null : i.getAction()) || next.isEmpty()) {
             stopSelf();
             return START_NOT_STICKY;
         }
         if (!next.equals(code)) {
             shutdown();
+            prefs=selected;
             code = next;
             try { routes=new JSONObject(prefs.getString("routes:"+next.split(":")[3],"{}")); }
             catch (JSONException invalid) { routes=new JSONObject(); }
@@ -182,22 +181,29 @@ public class Link extends Service {
         return START_STICKY;
     }
 
-    private void shutdown() {
+    void shutdown() {
         handler.removeCallbacks(syncTimeout);
-        if (worker != null) worker.interrupt();
-        synchronized (reconnect) { close(preferred); preferred=null; }
-        path="";
-        lastUpgrade=0;
-        close(socket);
-        socket = null;
+        handler.removeCallbacks(checkDirect);
+        handler.removeCallbacks(expireIdle);
+        synchronized (reconnect) {
+            if (worker != null) worker.interrupt();
+            worker=null;
+            code=null;
+            close(preferred);
+            preferred=null;
+            close(socket);
+            socket=null;
+            catalog=null;
+            status="正在连接电脑…";
+            path="";
+            lastUpgrade=0;
+        }
     }
 
     public void onDestroy() {
         instance = null;
         shutdown();
         getSystemService(ConnectivityManager.class).unregisterNetworkCallback(changes);
-        handler.removeCallbacks(checkDirect);
-        handler.removeCallbacks(expireIdle);
         dialer.shutdownNow();
         sender.shutdownNow();
         event("{\"type\":\"offline\",\"message\":\"连接已暂停\"}");
@@ -215,6 +221,7 @@ public class Link extends Service {
     }
 
     void attach() {
+        if (code==null) return;
         handler.removeCallbacks(expireIdle);
         probeSoon(false);
         synchronized (reconnect) { reconnect.notifyAll(); }
@@ -397,8 +404,12 @@ public class Link extends Service {
         }
         CompletableFuture<SSLSocket> winner=new CompletableFuture<>();
         CountDownLatch failed=new CountDownLatch(ips.size());
+        boolean relayFirst=cloud && route.optBoolean("relayFirst");
+        CountDownLatch fallback=new CountDownLatch(relayFirst?1:0);
         for (String ip:ips) dialer.execute(()->{
             try {
+                fallback.await(2500,TimeUnit.MILLISECONDS);
+                if (winner.isDone()) return;
                 SSLSocket s=tls(this,ip,47653,pair[3],false);
                 if (!winner.complete(s)) close(s);
             } catch (Exception e) {
@@ -408,7 +419,7 @@ public class Link extends Service {
             }
         });
         if (cloud) {
-            boolean preferDirect=wifi();
+            boolean preferDirect=!relayFirst && wifi();
             dialer.execute(()->{
                 try {
                     if (preferDirect) failed.await(2500,TimeUnit.MILLISECONDS);
@@ -416,6 +427,7 @@ public class Link extends Service {
                     SSLSocket s=Relay.open(route,pair[3]);
                     if (!winner.complete(s)) close(s);
                 } catch (Exception unavailable) {
+                    fallback.countDown();
                     relayError=failure(unavailable);
                     try { failed.await(6,TimeUnit.SECONDS); }
                     catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
@@ -495,13 +507,14 @@ public class Link extends Service {
     void request(String json) {
         lastSend=SystemClock.elapsedRealtime();
         SSLSocket dest = socket;
+        Thread owner=worker;
         sender.execute(() -> {
             try {
                 if (dest == null || dest != socket) throw new IOException();
                 write(dest,json);
             } catch (IOException e) {
                 close(dest);
-                event("{\"type\":\"error\",\"message\":\"连接断开，请先核对聊天记录。\"}");
+                if (owner==worker) event("{\"type\":\"error\",\"message\":\"连接断开，请先核对聊天记录。\"}");
             }
         });
     }
@@ -550,42 +563,32 @@ public class Link extends Service {
                     } finally { close(upgrade); }
                     if (Thread.currentThread().isInterrupted()) return;
                 }
-                catalog = null;
-                playHost=initial.optBoolean("play");
-                compact = "ready".equals(initial.optString("type"));
-                s.setSoTimeout(compact ? 375000 : 100000);
-                socket = s;
-                directError=relayError=sessionError="-";
-                retry = 1;
-                path=usb(s)?"USB 直连":relayed(s)?"Cloudflare 中继":s.getInetAddress().getHostAddress().equals(parts[1])?"直连":"备用地址直连";
-                state("已连接电脑 · "+path);
+                synchronized (reconnect) {
+                    if (worker!=Thread.currentThread()) return;
+                    catalog = null;
+                    playHost=initial.optBoolean("play");
+                    compact = "ready".equals(initial.optString("type"));
+                    s.setSoTimeout(compact ? 375000 : 100000);
+                    socket = s;
+                    directError=relayError=sessionError="-";
+                    retry = 1;
+                    path=usb(s)?"USB 直连":relayed(s)?"云中继":s.getInetAddress().getHostAddress().equals(parts[1])?"直连":"备用地址直连";
+                    state("已连接电脑 · "+path);
+                    if (compact) {
+                        if (foreground()) event("{\"type\":\"ready\"}");
+                    } else update(initial);
+                }
                 handler.post(()->{
-                    probeSoon(false);
+                    probeSoon(routes.optBoolean("relayFirst"));
                     if (relayed(socket) && !foreground()) handler.postDelayed(expireIdle,30000);
                 });
-                if (compact) {
-                    if (foreground()) event("{\"type\":\"ready\"}");
-                } else update(initial);
                 for (String raw; (raw = in.readLine()) != null;) {
                     if (Thread.currentThread().isInterrupted()) return;
                     JSONObject msg = new JSONObject(raw);
-                    String type = msg.optString("type");
-                    Main ui = screen;
-                    if ("list".equals(type) || "rows".equals(type) || "completed".equals(type)) update(msg);
-                    else if ("routes".equals(type)) {
-                        if (socket!=s || !pair.equals(code)) return;
-                        routes=msg;
-                        prefs.edit().putString("routes:"+parts[3],msg.toString()).apply();
-                        if (ui!=null && ui.foreground) ui.event(msg);
+                    synchronized (reconnect) {
+                        if (worker!=Thread.currentThread()) return;
+                        receive(msg,parts[3]);
                     }
-                    else if ("approval".equals(type)) approval(msg);
-                    else if ("questionNotice".equals(type)) notifyChat(msg,"有问题待回答");
-                    else if ("update".equals(type) && msg.has("apk")) {
-                        if (ui != null) ui.receivedApk(msg.optString("version"),msg.optString("apk"));
-                    }
-                    else if (ui != null && !"ping".equals(type) && (ui.foreground ||
-                            "sent".equals(type) || "withdrawn".equals(type) || "steered".equals(type)
-                            || "document".equals(type) || "prediction".equals(type) || "error".equals(type))) ui.event(msg);
                 }
             } catch (PairRejected e) {
                 sessionError=failure(e);
@@ -605,6 +608,7 @@ public class Link extends Service {
             }
             if (Thread.currentThread().isInterrupted()) return;
             synchronized (reconnect) {
+                if (worker!=Thread.currentThread()) return;
                 if (preferred!=null) continue;
                 state(routes.has("url")?"电脑未连接，正在重试…":"尚未同步中继，请先与电脑连接同一 Wi-Fi");
                 int delay = Math.min(foreground() ? 24 : 300, retry);
@@ -612,5 +616,22 @@ public class Link extends Service {
                 retry = delay * 2;
             }
         }
+    }
+
+    private void receive(JSONObject msg,String pin) throws JSONException {
+        String type=msg.optString("type");
+        Main ui=screen;
+        if ("list".equals(type) || "rows".equals(type) || "completed".equals(type)) update(msg);
+        else if ("routes".equals(type)) {
+            routes=msg;
+            prefs.edit().putString("routes:"+pin,msg.toString()).putString("name",msg.optString("name")).apply();
+            if (ui!=null && ui.foreground) ui.event(msg);
+        } else if ("approval".equals(type)) approval(msg);
+        else if ("questionNotice".equals(type)) notifyChat(msg,"有问题待回答");
+        else if ("update".equals(type) && msg.has("apk")) {
+            if (ui!=null) ui.receivedApk(msg.optString("version"),msg.optString("apk"));
+        } else if (ui!=null && !"ping".equals(type) && (ui.foreground ||
+                "sent".equals(type) || "withdrawn".equals(type) || "steered".equals(type)
+                || "document".equals(type) || "prediction".equals(type) || "error".equals(type))) ui.event(msg);
     }
 }

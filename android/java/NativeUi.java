@@ -12,7 +12,7 @@ final class NativeUi extends Views {
     final LinearLayout home, chat, offline, searchBar, codeForm;
     final FrameLayout pair;
     final ImageView create, more;
-    final TextView connection, heading, group, pageTitle, recentTab, projectTab;
+    final TextView connection, computer, heading, group, pageTitle, recentTab, projectTab;
     private static final int PAGE_SIZE=20;
     private boolean recent=true;
     private int recentLimit=PAGE_SIZE;
@@ -64,7 +64,7 @@ final class NativeUi extends Views {
         center.addView(mark,dp(72),dp(72));
         space(center,24);
         center.addView(title("连接电脑",24));
-        TextView note=text("打开电脑上的「Codex 远程连接」\n手机和电脑需在同一局域网或私人 VPN",14,MUTED);
+        TextView note=text("打开电脑上的「Codex 远程连接」\n普通配对码需要同一局域网或私人 VPN",14,MUTED);
         note.setGravity(Gravity.CENTER);
         note.setLineSpacing(dp(5),1.1f);
         put(center,note,16);
@@ -108,7 +108,7 @@ final class NativeUi extends Views {
         connection=text("正在连接电脑…",13,MUTED);
         pad(connection,14,4);
         flex(offline,connection);
-        offline.addView(button("重新配对",this::forget));
+        offline.addView(button("切换电脑",settings::computers));
         addView(offline,FILL,FIT);
         home=column();
         flex(this,home);
@@ -116,7 +116,14 @@ final class NativeUi extends Views {
         bar.setPadding(dp(17),dp(12),dp(7),dp(10));
         pageTitle=title("所有聊天",Math.min(29,Math.max(21,font*1.66f)));
         pageTitle.setLetterSpacing(-.025f);
-        flex(bar,pageTitle);
+        LinearLayout titles=column();
+        titles.addView(pageTitle);
+        computer=text("",13,MUTED);
+        computer.setSingleLine();
+        computer.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titles.addView(computer);
+        click(titles,settings::computers);
+        flex(bar,titles);
         query=edit("搜索聊天或项目");
         watch(query,s->resetList());
         bar.addView(tool(R.drawable.ic_glass,"搜索聊天",this::search));
@@ -258,6 +265,7 @@ final class NativeUi extends Views {
         if (!a.prefs.contains("code")) { pair.setVisibility(VISIBLE); return; }
         pair.setVisibility(GONE);
         codeForm.setVisibility(GONE);
+        computer.setText(Computers.label(a.prefs)+" ▾");
         if (!target.isEmpty()) pending=target;
         if (!fresh && current.isEmpty()) home.setVisibility(VISIBLE);
         if (!connected) offline.setVisibility(VISIBLE);
@@ -298,25 +306,26 @@ final class NativeUi extends Views {
         pairing.show();
     }
 
-    private void forget() {
-        a.forget();
-        clearSession();
-    }
-
     void clearSession() {
         if (terminal!=null) terminal.close();
         if (browser!=null) browser.dispose();
         media.clear();
         connected=fresh=compact=canPick=canPredict=expandedReady=false;
-        rows.clear(); expanded.clear();
+        rows.clear();
+        expanded.clear();
+        query.setText("");
+        searchBar.setVisibility(GONE);
+        create.setEnabled(false);
+        connection.setText("正在连接电脑…");
         localStarts.clear();
         returnToTop=false;
         recentLimit=PAGE_SIZE;
         waiting=new JSONObject();
         questions.display(null);
-        pending=project=current="";
+        pending=project=current=documentKey="";
         menu=null;
         transcript.clear();
+        composer.offline();
         composer.reset();
         offline.setVisibility(GONE);
         home.setVisibility(GONE);
@@ -475,6 +484,7 @@ final class NativeUi extends Views {
             canPredict=m.optBoolean("predictions");
             queueActions=m.optBoolean("queueActions");
             directSteer=m.optBoolean("directSteer");
+            settings.refresh();
             offline.setVisibility(GONE);
             create.setEnabled(true);
             media.refresh();
@@ -527,7 +537,6 @@ final class NativeUi extends Views {
         String id=str(m,"id"), type=str(m,"type"), message=str(m,"message");
         boolean same=current.equals(id);
         switch (type) {
-            case "paired": activate(""); return;
             case "ready":
                 if (a.foreground) send("open","sync",true,"follow",transcript.following);
                 return;
@@ -560,7 +569,11 @@ final class NativeUi extends Views {
                 if (home.getVisibility()==VISIBLE) adapter.refresh();
                 if (same) questions.display(m.optJSONObject("prompt"));
                 return;
-            case "routes": case "alerts": settings.refresh(); return;
+            case "routes":
+                computer.setText(Computers.label(a.prefs)+" ▾");
+                settings.refresh();
+                return;
+            case "alerts": settings.refresh(); return;
             case "install": settings.status(message); return;
             case "update": settings.offer(str(m,"version"),false); return;
             case "withdrawn":

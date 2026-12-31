@@ -175,6 +175,7 @@ struct HomeView: View {
     @State private var searching = false
     @FocusState private var searchFocus: Bool
     @State private var settings = false
+    @State private var computers = false
     @State private var terminal = false
     @State private var projects = false
     @State private var selected: Packet?
@@ -229,11 +230,12 @@ struct HomeView: View {
                 HStack {
                     Text(remote.status).font(.system(size:13)).foregroundStyle(Color.muted)
                     Spacer()
-                    Button("重新配对") { remote.forget() }.frame(minHeight:44)
+                    Button("切换电脑") { computers = true }.frame(minHeight:44)
                 }.padding(.horizontal,14).background(Color.surface)
             }
         }
         .sheet(isPresented:$settings) { SettingsView() }
+        .sheet(isPresented:$computers) { ComputerPicker() }
         .sheet(isPresented:$terminal) {
             if let pair = remote.pair { TerminalView(pair:pair,thread:remote.current) }
         }
@@ -260,8 +262,13 @@ struct HomeView: View {
 
     private var homeBar: some View {
         HStack(spacing:0) {
-            Text("所有聊天").font(.system(size:min(29,max(21,size*1.66)),weight:.bold))
-                .lineLimit(1).minimumScaleFactor(0.8).accessibilityAddTraits(.isHeader)
+            Button { computers = true } label: {
+                VStack(alignment:.leading,spacing:2) {
+                    Text("所有聊天").font(.system(size:min(29,max(21,size*1.66)),weight:.bold))
+                        .lineLimit(1).minimumScaleFactor(0.8).accessibilityAddTraits(.isHeader)
+                    Text(remote.computerName + " ▾").font(.system(size:13)).lineLimit(1).foregroundStyle(Color.muted)
+                }
+            }.accessibilityHint("切换电脑")
             Spacer(minLength:0)
             Button(action:search) { ToolIcon(name:"magnifyingglass",label:"搜索聊天") }
             Button { terminal = true } label: { ToolIcon(name:"terminal",label:"远程终端") }.disabled(!remote.connected)

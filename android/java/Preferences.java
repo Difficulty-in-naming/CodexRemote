@@ -115,6 +115,49 @@ final class Preferences {
         return label;
     }
 
+    void computers() {
+        close();
+        Views.Sheet picker=ui.new Sheet("切换电脑","取消",.86f);
+        for (android.content.SharedPreferences item:a.computers.saved()) {
+            String code=item.getString("code","");
+            String[] parts=code.split(":");
+            boolean active=item==a.prefs;
+            String detail=parts[1]+" · "+parts[3].substring(0,6);
+            picker.item(Computers.label(item),detail,0,active,()->{
+                if (!active) a.changeComputer(code);
+            });
+        }
+        picker.item("添加电脑","扫码、粘贴配对码或输入 IP",R.drawable.ic_qr,false,this::addComputer);
+        picker.item("移除当前电脑","仅从这台手机移除",0,false,()->{
+            new android.app.AlertDialog.Builder(a)
+                    .setTitle("移除 "+Computers.label(a.prefs)+"？")
+                    .setMessage("下次连接这台电脑需要重新配对。")
+                    .setNegativeButton("取消",null)
+                    .setPositiveButton("移除",(d,which)->a.changeComputer(null)).show();
+        });
+        picker.show();
+    }
+
+    private void addComputer() {
+        Views.Sheet add=ui.new Sheet("添加电脑","取消",.9f);
+        add.item("扫码连接","",R.drawable.ic_qr,false,a::scan);
+        add.item("输入 IP 连接","",0,false,ui::pairByIp);
+        EditText code=ui.edit("粘贴配对码");
+        code.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        code.setSaveEnabled(false);
+        ui.put(add.body,code,8);
+        add.body.addView(ui.button("连接",()->{
+            String value=code.getText().toString().trim();
+            if (!value.matches(Computers.PAIR)) {
+                code.setError("不是有效的 Codex 远程配对码");
+                return;
+            }
+            add.dismiss();
+            a.pair(value);
+        }),FILL,FIT);
+        add.show();
+    }
+
     void show() {
         if (dialog!=null) return;
         boolean paired=a.prefs.contains("code");
@@ -155,6 +198,15 @@ final class Preferences {
 
         if (paired) {
             LinearLayout connections=group(2);
+            LinearLayout current=line(connections,"切换电脑");
+            TextView name=ui.text(Computers.label(a.prefs),14,MUTED);
+            name.setSingleLine();
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setGravity(Gravity.END);
+            ui.flex(current,name);
+            current.addView(ui.symbol(R.drawable.ic_chev,16,MUTED));
+            ui.click(current,this::computers);
+            ui.divider(connections,0);
             route=ui.text("",13,MUTED);
             line(connections,"连接方式").addView(route);
             ui.divider(connections,0);

@@ -18,6 +18,8 @@ import org.json.JSONException;
 public class Main extends Activity {
     NativeUi ui;
     SharedPreferences prefs;
+    Computers computers;
+    private volatile int session;
     Alerts alerts;
     volatile String download;
     boolean github;
@@ -35,7 +37,8 @@ public class Main extends Activity {
 
     public void onCreate(Bundle state) {
         super.onCreate(state);
-        prefs = getSharedPreferences(Link.PREF,0);
+        computers = new Computers(this);
+        prefs = computers.current();
         alerts = new Alerts(this);
         ui = new NativeUi(this);
         setContentView(ui);
@@ -145,23 +148,18 @@ public class Main extends Activity {
     }
 
     void event(JSONObject msg) {
+        int source=session;
         runOnUiThread(() -> {
-            if (!isDestroyed()) ui.receive(msg);
+            if (!isDestroyed() && source==session) ui.receive(msg);
         });
     }
 
     void pair(String code) {
-        if (!code.matches(Link.PAIR)) {
+        if (!code.matches(Computers.PAIR)) {
             Toast.makeText(this,"不是有效的 Codex 远程配对码",Toast.LENGTH_SHORT).show();
             return;
         }
-        String old = prefs.getString("code","");
-        if (!old.isEmpty() && !code.equals(old)) ui.clearSession();
-        SharedPreferences.Editor edit = prefs.edit();
-        if (!old.isEmpty() && !code.split(":")[3].equals(old.split(":")[3])) edit.clear();
-        edit.putString("code",code).apply();
-        startForegroundService(new Intent(this, Link.class));
-        event("{\"type\":\"paired\"}");
+        changeComputer(code);
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
     }
@@ -301,12 +299,20 @@ public class Main extends Activity {
             alertSettings();
         }
     }
-    void forget() {
-        runOnUiThread(() -> {
-            prefs.edit().clear().apply();
-            stopService(new Intent(Main.this,Link.class));
-            getSystemService(NotificationManager.class).cancelAll();
-        });
+    void changeComputer(String code) {
+        ui.settings.close();
+        Link.visible="";
+        if (Link.instance!=null) Link.instance.shutdown();
+        session++;
+        getSystemService(NotificationManager.class).cancelAll();
+        if (code==null) computers.removeCurrent();
+        else computers.select(code);
+        prefs=computers.current();
+        ui.clearSession();
+        if (prefs.contains("code")) {
+            startForegroundService(new Intent(this,Link.class));
+            ui.activate("");
+        } else stopService(new Intent(this,Link.class));
     }
     boolean unread(String id,String turn) {
         return !turn.isEmpty() && prefs.getString("dot:"+id,"").equals(turn);

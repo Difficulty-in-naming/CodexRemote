@@ -25,7 +25,8 @@ struct PlayNote: Codable, Equatable, Identifiable {
 }
 
 @MainActor final class Remote: ObservableObject {
-    @Published private(set) var pair = Pairing.load()
+    @Published private(set) var pair = Pairing.saved()?.first
+    @Published private(set) var computerName = ""
     @Published private(set) var status = "正在连接电脑…"
     @Published private(set) var rows: [Packet] = []
     @Published private(set) var turns: [Packet] = []
@@ -150,6 +151,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
     var draftID: String { current.isEmpty && !project.isEmpty ? "new:"+project : current }
 
     init() {
+        computerName = pair?.label ?? ""
         wire.onPacket = { [weak self] packet in self?.receive(packet) }
         wire.onDisconnect = { [weak self] message in self?.disconnected(message) }
         predictor = defaults.string(forKey: key("predictor")) ?? "gpt-6.3-astra"
@@ -162,40 +164,41 @@ struct PlayNote: Codable, Equatable, Identifiable {
     func pairWith(_ text: String) {
         let code = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = Pairing(code) else { error = "不是有效的 Codex 远程配对码"; return }
-        guard Pairing.save(code) else { error = "无法将配对凭据存入钥匙串"; return }
-        if pair != nil {
-            retry?.cancel()
-            wire.stop()
-            status = "正在连接电脑…"
-            pending = ""
-            waiting = false
-            unread = []
-            rows = []
-            reset("", "")
-        }
-        starts.removeAll()
-        pendingQuestions.removeAll()
-        pair = value
-        active = false
-        predictor = defaults.string(forKey: key("predictor")) ?? "gpt-6.3-astra"
-        automaticPredictions = defaults.object(forKey:key("automaticPredictions")) as? Bool ?? (predictor != "off")
-        resume()
+        selectComputer(value)
+    }
+
+    func selectComputer(_ value: Pairing) {
+        guard value.select() else { error = "无法将配对凭据存入钥匙串"; return }
+        switchTo(value)
     }
 
     func forget() {
-        guard Pairing.forget() else { error = "无法移除配对凭据"; return }
+        guard pair?.forget() == true else { error = "无法移除配对凭据"; return }
+        switchTo(Pairing.saved()?.first)
+    }
+
+    private func switchTo(_ next: Pairing?) {
         retry?.cancel()
         wire.stop()
+        active = false
+        delay = 1
+        route = ""
         status = "正在连接电脑…"
         starts.removeAll()
         pendingQuestions.removeAll()
-        pair = nil
+        if waiting { error = "请回到原电脑核对发送记录后再重试" }
+        pair = next
+        computerName = next?.label ?? ""
         rows = []
         unread = []
         pending = ""
         waiting = false
         reset("", "")
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        guard next != nil else { return }
+        predictor = defaults.string(forKey: key("predictor")) ?? "gpt-6.3-astra"
+        automaticPredictions = defaults.object(forKey:key("automaticPredictions")) as? Bool ?? (predictor != "off")
+        resume()
     }
 
     func resume() {
@@ -529,10 +532,14 @@ struct PlayNote: Codable, Equatable, Identifiable {
             status = "配对码已失效，请重新配对"
             return
         case "routes":
-            if let pair, !pair.remember(m) { error = "无法把备用连接存入钥匙串" }
+            if let pair {
+                if !pair.remember(m) { error = "无法把备用连接存入钥匙串" }
+                computerName = pair.label
+                if active { wire.probeDirect(pair,immediate:m["relayFirst"] as? Bool == true) }
+            }
             return
         case "ready":
-            route = wire.relayed ? "Cloudflare 中继" : "直连"
+            route = wire.relayed ? "云中继" : "直连"
             if active, let pair { wire.probeDirect(pair) }
             compact = true
             if active { sync() }

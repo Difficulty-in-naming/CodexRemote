@@ -5,6 +5,9 @@ import hmac
 import json
 import os
 import re
+import socket
+import sys
+from pathlib import Path
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
@@ -21,16 +24,55 @@ def configuration(store):
     elif path.stat().st_mode & 0o077:
         raise ValueError("relay.json 权限需要设为 600。")
     data = json.loads(raw)
-    if not re.fullmatch(r"wss://[a-zA-Z0-9.-]+", data["url"]) or not re.fullmatch("[0-9a-f]{64}", data["key"]):
+    if not re.fullmatch(r"wss://[a-zA-Z0-9.-]{1,253}", data["url"]) or not re.fullmatch("[0-9a-f]{64}", data["key"]):
         raise ValueError("云中继配置无效。")
     return data
+
+
+def bundled_profile():
+    if not getattr(sys, "frozen", False):
+        return None
+    program = Path(sys.executable)
+    folder = program.parents[3] if sys.platform == "darwin" else program.parent
+    path = folder / "internal-relay.json"
+    return path if path.is_file() else None
+
+
+def invitation(store):
+    config = configuration(store)
+    if not config or config["url"].lower().endswith(".workers.dev"):
+        raise ValueError("需要本机自托管中继配置。")
+    invite = hmac.digest(config["key"].encode(), b"codexremote/relay/register/v1", hashlib.sha256).hex()
+    return {"url": config["url"], "invite": invite}
+
+
+def routes(ip, store, bridge, context, status):
+    direct = dict(direct=[ip], name=socket.gethostname())
+    profile = bundled_profile()
+    if profile:
+        config = json.loads(profile.read_bytes())
+        if (set(config) != {"url", "invite"} or not re.fullmatch(r"wss://[a-zA-Z0-9.-]{1,253}", config["url"])
+                or not re.fullmatch("[0-9a-f]{64}", config["invite"])):
+            raise ValueError("内部中继配置无效。")
+    else:
+        config = configuration(store)
+    if not config:
+        return direct, None
+    link = Relay(bridge, context, config, status)
+    first = not link.url.lower().endswith(".workers.dev")
+    return dict(direct, url=link.url, ticket=link.visitor, relayFirst=first), link
 
 
 class Relay:
     def __init__(self, bridge, context, config, status):
         self.bridge, self.context, self.status = bridge, context, status
         self.url = config["url"]
-        self.headers = {"Authorization": "Bearer " + config["key"]}
+        self.invite = config.get("invite")
+        if self.invite:
+            key = hmac.digest(bridge.token.encode(), b"codexremote/relay/desktop/v1", hashlib.sha256).hex()
+        else:
+            key = config["key"]
+        self.headers = {"Authorization": "Bearer " + key}
         # This separate capability permits relay access only. Revoking the pairing changes it too.
         self.visitor = hmac.digest(bridge.token.encode(), b"codexremote/relay/visitor/v1", hashlib.sha256).hex()
 
@@ -46,6 +88,8 @@ class Relay:
                 streams = set()
                 try:
                     headers = {**self.headers, "X-Visitor": self.visitor}
+                    if self.invite:
+                        headers["X-Invite"] = self.invite
                     async with connect(self.url+"/host", additional_headers=headers, compression=None,
                                        max_size=128, close_timeout=2) as control:
                         delay = 1

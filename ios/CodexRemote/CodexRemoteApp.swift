@@ -83,7 +83,7 @@ struct PairView: View {
                         .frame(width:72,height:72).background(Color.ink,in:RoundedRectangle(cornerRadius:16))
                         .accessibilityHidden(true)
                     Text("连接电脑").font(.system(size:24,weight:.bold)).padding(.top,24)
-                    Text("打开电脑上的「Codex 远程连接」\n手机和电脑需在同一局域网或私人 VPN")
+                    Text("打开电脑上的「Codex 远程连接」\n普通配对码需要同一局域网或私人 VPN")
                         .font(.system(size:14)).multilineTextAlignment(.center).lineSpacing(5)
                         .foregroundStyle(Color.muted).padding(.top,16).padding(.bottom,32)
                     if DataScannerViewController.isSupported {
@@ -116,8 +116,10 @@ struct PairView: View {
             }
         }
         .overlay(alignment:.topTrailing) {
-            Button { settings = true } label: { ToolIcon(name:"gearshape",label:"设置") }
-                .padding(.trailing,7).padding(.top,10)
+            if remote.pair == nil {
+                Button { settings = true } label: { ToolIcon(name:"gearshape",label:"设置") }
+                    .padding(.trailing,7).padding(.top,10)
+            }
         }
         .background(Color.canvas.ignoresSafeArea())
         .sheet(isPresented:$settings) { SettingsView() }
@@ -306,6 +308,47 @@ struct TerminalView: View {
     }
 }
 
+struct ComputerPicker: View {
+    @EnvironmentObject private var remote: Remote
+    @Environment(\.dismiss) private var dismiss
+    @State private var adding = false
+    @State private var removing = false
+    private let computers = Pairing.saved() ?? []
+
+    var body: some View {
+        MobileSheet(title:"切换电脑",close:"取消") {
+            ForEach(computers,id:\.scope) { computer in
+                ChoiceRow(label:computer.label,detail:"\(computer.address) · \(computer.scope.prefix(6))",
+                          selected:computer.scope == remote.pair?.scope) {
+                    dismiss()
+                    if computer.scope != remote.pair?.scope { remote.selectComputer(computer) }
+                }
+                Divider()
+            }
+            ChoiceRow(label:"添加电脑",detail:"扫码、粘贴配对码或输入 IP",icon:"qrcode.viewfinder") {
+                adding = true
+            }
+            Divider()
+            Button("移除当前电脑",role:.destructive) { removing = true }
+                .frame(minHeight:48)
+                .confirmationDialog("移除 \(remote.computerName) 后，下次连接需要重新配对",isPresented:$removing,titleVisibility:.visible) {
+                    Button("移除",role:.destructive) {
+                        dismiss()
+                        remote.forget()
+                    }
+                }
+        }
+        .sheet(isPresented:$adding) {
+            NavigationStack {
+                PairView()
+                    .navigationTitle("添加电脑")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("取消") { adding = false } }
+            }.presentationDetents([.large])
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject var remote: Remote
     @Environment(\.dismiss) private var dismiss
@@ -313,7 +356,7 @@ struct SettingsView: View {
     @AppStorage("notify") private var notify = true
     @AppStorage("sound") private var sound = true
     @State private var page = 0
-    @State private var removing = false
+    @State private var computers = false
     @State private var checking = false
     @State private var update = ""
     private let releases = URL(string:"https://github.com/Difficulty-in-naming/CodexRemote/releases/latest")!
@@ -461,6 +504,11 @@ struct SettingsView: View {
             VStack(spacing:13) {
                 if paired {
                     VStack(spacing:0) {
+                        Button { computers = true } label: {
+                            LabeledContent("切换电脑",value:remote.computerName)
+                                .frame(minHeight:48).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        Divider()
                         LabeledContent("连接方式",value:remote.connected ? remote.route : "未连接").frame(minHeight:48)
                         Divider()
                         AddressButtons { dismiss() }
@@ -477,14 +525,9 @@ struct SettingsView: View {
                         Link("查看 GitHub 发布页",destination:releases).frame(minHeight:44)
                     }
                 }.padding(.horizontal,16).background(Color.surface,in:RoundedRectangle(cornerRadius:16))
-                if paired {
-                    Button("解除配对",role:.destructive) { removing = true }.frame(minHeight:44)
-                        .confirmationDialog("下次使用需要重新扫码",isPresented:$removing) {
-                            Button("解除配对",role:.destructive) { dismiss(); remote.forget() }
-                        }
-                }
             }.padding(.horizontal,16)
         }
+        .sheet(isPresented:$computers) { ComputerPicker() }
     }
 }
 
