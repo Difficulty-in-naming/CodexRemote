@@ -7,13 +7,17 @@
 1. 开工前检查分支、暂存区和工作区。直接修改原工程，保留其他任务的改动；同一文件有混合修改时，只暂存本次的片段。
 2. 按下文验证改动，检查待提交的文件清单和完整差异，运行 `git diff --cached --check`。这是公开仓库，不提交配对码、私钥、签名材料、真实聊天、原始日志、本机配置或构建产物。
 3. 确认当前分支是 `main`，`origin` 指向 `Difficulty-in-naming/CodexRemote`，待推送到 `main` 的历史只包含本次提交。用中文概括改动并提交。iOS 按下节构建并推送，其他改动执行 `git push origin main`。若目标不符、存在无关提交或远端分叉，保留现场并说明阻塞原因，禁止强推。
-4. 用 `git ls-remote origin refs/heads/main` 回读远端，与本次提交核对。交付时给出提交链接和验证结果。推送会触发 GitHub Actions 构建；只有明确要求发布时才打标签、签名或创建 Release。
+4. 用 `git ls-remote origin refs/heads/main` 回读远端，与本次提交核对。交付时给出提交链接和验证结果。除下节已授权的 iOS 签名与 Installer 分发外，只有明确要求发布时才签名、打标签或创建 GitHub Release。
 
 ## iOS 构建与推送
 
-1. 修改 `ios/` 或明确要求构建 iOS 时，构建和 GitHub 推送都在美国 Mac 上执行。跨机使用 SSH 别名 `美国Mac`，沿用已绑定的原工程。开工和推送前执行 `git fetch origin`，核对 `origin/main` 和 `origin/codex/ai`。
-2. 确认检出的就是待推送提交，用 Xcode 构建 `ios/CodexRemote.xcodeproj` 的 `CodexRemote` 方案，使用 Release 配置和真机 SDK（`iphoneos`）。GitHub Actions 的模拟器编译只作补充。美国 Mac 不可用或验证失败时，停止推送并说明原因。
-3. 验证通过后在美国 Mac 执行 `git push --atomic origin HEAD:refs/heads/main HEAD:refs/heads/codex/ai`，再用 `git ls-remote origin refs/heads/main refs/heads/codex/ai` 确认两支都指向构建通过的提交。
+每次 iOS 真机构建成功后，直接签名并推送到 Installer，无需再次询问。此授权不包括上传 App Store Connect。
+
+1. 修改 `ios/` 或明确要求构建 iOS 时，在美国 Mac 的原工程完成构建、签名和推送。跨机使用 SSH 别名 `美国Mac`。开工和推送前用 `git fetch origin main:refs/remotes/origin/main codex/ai:refs/remotes/origin/codex/ai` 显式更新并核对两支。
+2. 先核对 Installer 上的版本，新包递增构建号。确认检出待推送提交后，用 Xcode 将 `ios/CodexRemote.xcodeproj` 的 `CodexRemote` 方案按 Release、真机 SDK（`iphoneos`）归档。GitHub Actions 的模拟器编译只作补充。
+3. 沿用现有 Apple Distribution 签名和 Ad Hoc 描述文件，以 `release-testing` 导出 IPA。校验签名、描述文件、Bundle ID、版本和构建号。美国 Mac 不可用或验证失败时，停止推送并说明原因。
+4. 执行 `git push --atomic origin HEAD:refs/heads/main HEAD:refs/heads/codex/ai`，再用 `git ls-remote origin refs/heads/main refs/heads/codex/ai` 确认两支都指向构建通过的提交。
+5. 通过 Packsmith 将已验证的 Ad Hoc 包推送到 Installer。核对 iOS 安装页、安装清单和实际下载的 IPA 与本次构建一致，交付安装链接。推送结果不明时先查线上记录，避免重复发布。
 
 ## 开发和验证
 
