@@ -163,7 +163,7 @@ final class NativeUi extends Views {
         list.setOnItemLongClickListener((v,item,i,id)->adapter.actions(i));
         flex(home,list);
         chat=column();
-        chat.setBackgroundColor(0xff131313);
+        chat.setBackgroundColor(0xff16181b);
         flex(this,chat);
         LinearLayout top=row();
         top.setPadding(dp(3),dp(9),dp(5),dp(10));
@@ -204,10 +204,15 @@ final class NativeUi extends Views {
         transcript=new Transcript(this);
         FrameLayout history=new FrameLayout(a);
         history.addView(transcript.scroll,FILL,FILL);
-        FrameLayout.LayoutParams jump=new FrameLayout.LayoutParams(dp(38),dp(38),Gravity.BOTTOM|Gravity.END);
-        jump.setMargins(0,0,dp(16),dp(4));
+        history.addView(transcript.loading,new FrameLayout.LayoutParams(FIT,FIT,Gravity.CENTER));
+        FrameLayout.LayoutParams jump=new FrameLayout.LayoutParams(dp(38),dp(38),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        jump.bottomMargin=dp(4);
         history.addView(transcript.bottom,jump);
         flex(chat,history);
+        LinearLayout.LayoutParams progress=new LinearLayout.LayoutParams(FIT,FIT);
+        progress.gravity=Gravity.CENTER_HORIZONTAL;
+        progress.setMargins(dp(12),dp(3),dp(12),0);
+        chat.addView(transcript.progress,progress);
         questions=new QuestionCard(this);
         LinearLayout.LayoutParams card=new LinearLayout.LayoutParams(FILL,FIT);
         card.setMargins(dp(15),dp(4),dp(15),0);
@@ -324,6 +329,7 @@ final class NativeUi extends Views {
         questions.display(null);
         pending=project=current=documentKey="";
         menu=null;
+        transcript.cache.evictAll();
         transcript.clear();
         composer.offline();
         composer.reset();
@@ -373,7 +379,7 @@ final class NativeUi extends Views {
         sheet.show();
     }
 
-    private void actions(String id) {
+    void actions(String id) {
         if (!rows.containsKey(id)) return;
         Sheet sheet=new Sheet(str(rows.get(id),"name"),"取消",.80f);
         sheet.item("复制深度链接","",R.drawable.ic_link,false,()->a.copyChat(id,true));
@@ -413,13 +419,13 @@ final class NativeUi extends Views {
         a.visible(id);
         chat.setVisibility(VISIBLE);
         home.setVisibility(GONE);
-        transcript.clear();
-        composer.reset();
-        header();
         if (connected && a.foreground) {
-            send("open");
+            send("open","recent",!fresh);
             if (canPick) send("models");
         }
+        transcript.open(id);
+        composer.reset();
+        header();
         if (fresh) keyboard(composer.input,true);
     }
 
@@ -493,6 +499,7 @@ final class NativeUi extends Views {
         for (int i=0;i<removed.length();i++) {
             String id=removed.optString(i);
             rows.remove(id);
+            transcript.cache.remove(id);
             localStarts.remove(id);
         }
         for (int i=0;i<changes.length();i++) {
@@ -583,6 +590,7 @@ final class NativeUi extends Views {
                 return;
             case "sent": case "steered": composer.receipt(m); return;
             case "error":
+                if (same && "open".equals(str(m,"op"))) transcript.loading.setVisibility(GONE);
                 if (str(m,"op").endsWith("Update")) settings.localStatus(message);
                 else if ("answer".equals(str(m,"op"))) { questions.retry(); toast(message); }
                 else composer.error(m);

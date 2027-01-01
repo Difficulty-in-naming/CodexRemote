@@ -212,7 +212,7 @@ class Window:
                                             activebackground="#141414", activeforeground="white",
                                             selectcolor="#303030")
         self.status = label("准备连接…", 11, "#86d9ae")
-        label("配对码可控制本机 Codex，请勿分享", 10, "#bbbbbb")
+        label("手机发起的任务使用完全访问，请勿分享配对码", 10, "#bbbbbb")
         self.terminal_status = label("手机终端已关闭", 10, "#bbbbbb")
         options = tk.Frame(root, bg="#141414")
         options.pack(pady=(6,0))
@@ -274,7 +274,7 @@ class Window:
 
     def open_desktop(self):
         if not messagebox.askokcancel("联动打开 Codex",
-                "联动后，手机可向电脑正在执行的任务立即发送排队消息。\n\n"
+                "联动后，手机可以立即补充正在执行的完全访问任务。\n\n"
                 "请先等现有任务完成并完全退出 Codex，再点确定。联动期间请保持连接程序打开。",
                 parent=self.root):
             return
@@ -358,7 +358,7 @@ class Window:
         tk.Label(prompt, text=f"来自 {ip} 的连接请求", bg="#141414", fg="white").pack(pady=(20,6))
         tk.Label(prompt, text="  ".join(code[i:i+4] for i in range(0,12,4)),
                  bg="#141414", fg="#86d9ae", font=("Courier", 21, "bold")).pack(padx=24, pady=8)
-        tk.Label(prompt, text="确认手机核对码完全一致后再同意。\n配对后，手机可以查看聊天、发送消息和批准操作。\n60 秒内有效。",
+        tk.Label(prompt, text="请在 60 秒内确认两端核对码完全一致。\n配对后，手机可查看聊天、批准操作，\n并以完全访问权限发起任务，读写电脑文件和联网。",
                  bg="#141414", fg="#dddddd").pack(padx=18, pady=6)
         buttons = tk.Frame(prompt, bg="#141414")
         buttons.pack(pady=(8,20))

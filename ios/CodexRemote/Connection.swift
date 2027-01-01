@@ -499,7 +499,8 @@ struct Pairing {
         pending.removeAll()
         searchOffset = 0
         expectResponse(in: onStream == nil ? 15 : 65)
-        send(initial ?? ["token": pair.token, "compact": true, "media": true, "questions": true, "routes": true])
+        send(initial ?? ["token": pair.token, "compact": true, "media": true, "inlineMedia": true,
+                         "questions": true, "routes": true])
         initial = nil
         read(peer)
     }

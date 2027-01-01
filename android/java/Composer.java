@@ -24,6 +24,7 @@ final class Composer extends LinearLayout {
     private String sentKey="", sentText="", ticket="", prediction="", queueKey="";
     private JSONArray queued=new JSONArray();
     private boolean loading, canStop, canSteer, starting, queueButton, optimistic;
+    private boolean sendingQueued;
 
     Composer(NativeUi ui) {
         super(ui.a);
@@ -167,6 +168,7 @@ final class Composer extends LinearLayout {
 
     void reset() {
         ticket=prediction=queueKey="";
+        starting=sendingQueued=false;
         queue(new JSONArray());
         loading=true;
         notes.load();
@@ -183,8 +185,10 @@ final class Composer extends LinearLayout {
 
     void offline() {
         conflict.setVisibility(GONE);
-        if (waiting()) ui.toast("连接中断，请核对记录后再发送");
+        if (waiting() || sendingQueued) ui.toast("连接中断，请核对记录后再发送");
         sentKey=queueKey=ticket=prediction="";
+        sendingQueued=false;
+        ui.transcript.offline();
         queue(queued);
         update();
     }
@@ -271,12 +275,12 @@ final class Composer extends LinearLayout {
         canSteer=canSendNow();
         starting=!busy && !pausedQueue() && items.length()>0 && ui.connected;
         int first=starting?1:0;
-        queueBox.setVisibility(items.length()==first?GONE:VISIBLE);
         if (!starting) ui.transcript.outgoing("",null);
         for (int i=0;i<items.length();i++) {
             JSONObject item=items.optJSONObject(i);
             String key=str(item,"id");
-            TextView withdraw=ui.button("撤回",()->queuedAction(key,false));
+            if (sendingQueued && key.equals(queueKey)) continue;
+            TextView withdraw=ui.button("撤回",()->queuedAction(item,false));
             withdraw.setTextColor(0xffbbbbbb);
             withdraw.setEnabled(ui.connected && queueKey.isEmpty());
             if (i<first) {
@@ -284,7 +288,7 @@ final class Composer extends LinearLayout {
                 ui.transcript.outgoing(str(item,"text"),withdraw);
                 continue;
             }
-            if (i>first) ui.divider(queue,0);
+            if (queue.getChildCount()>0) ui.divider(queue,0);
             LinearLayout box=ui.column(), line=ui.row();
             box.setPadding(ui.dp(13),ui.dp(11),ui.dp(13),ui.dp(1));
             TextView label=ui.text(str(item,"text"),ui.font,WHITE);
@@ -293,7 +297,7 @@ final class Composer extends LinearLayout {
             box.addView(label,FILL,FIT);
             ui.flex(line,ui.text("已排队",Math.max(12,ui.font-1),MUTED));
             if ((busy || pausedQueue()) && ui.queueActions) {
-                TextView now=canSteer || pausedQueue() ? ui.button("立即发送",()->queuedAction(key,true))
+                TextView now=canSteer || pausedQueue() ? ui.button("立即发送",()->queuedAction(item,true))
                         : ui.button("如何立即发送",this::linkedHelp);
                 now.setEnabled(withdraw.isEnabled());
                 line.addView(now);
@@ -302,12 +306,20 @@ final class Composer extends LinearLayout {
             box.addView(line);
             queue.addView(box);
         }
+        queueBox.setVisibility(queue.getChildCount()==0?GONE:VISIBLE);
     }
 
-    private void queuedAction(String key,boolean now) {
+    private void queuedAction(JSONObject item,boolean now) {
         if (!ui.connected || !queueKey.isEmpty()) return;
+        String key=str(item,"id");
         queueKey=key;
+        sendingQueued=now;
+        if (now) {
+            ui.keyboard(input,false);
+            ui.transcript.immediate(key,str(item,"text"));
+        }
         queue(queued);
+        update();
         if (now) ui.send(pausedQueue()?"startQueued":"sendNow","key",key,"turn",str(ui.thread(),"turn"));
         else ui.send("withdraw","key",key);
     }
@@ -332,11 +344,17 @@ final class Composer extends LinearLayout {
         if (item!=null && item.optBoolean("auto") && !result.contains("auto")) result.add(0,"auto");
         return result;
     }
-    private String depth(String level) {
+    static String depth(String level) {
         switch (level) {
-            case "low":return "低"; case "minimal":return "最低"; case "none":return "关闭";
-            case "medium":return "中"; case "high":return "高"; case "xhigh":return "极高";
-            case "persistent":return "持续"; case "auto":return "Auto"; case "":return "思考深度";
+            case "low":return "低";
+            case "minimal":return "最低";
+            case "none":return "关闭";
+            case "medium":return "中";
+            case "high":return "高";
+            case "xhigh":return "极高";
+            case "persistent":return "持续";
+            case "auto":return "Auto";
+            case "":return "思考深度";
             default:return level;
         }
     }
@@ -479,6 +497,7 @@ final class Composer extends LinearLayout {
         String message=notes.message(value).trim();
         if (message.isEmpty()) return;
         if (message.codePointCount(0,message.length())>16000) { ui.toast("消息和标签超过 16000 字，请缩短后发送"); return; }
+        ui.keyboard(input,false);
         conflict.setVisibility(GONE);
         sentNotes=notes.serialized();
         sentMessage=message;
@@ -487,7 +506,8 @@ final class Composer extends LinearLayout {
         sentSelection=inherit || running(ui.thread()) || queued.length()>0?null:selection;
         optimistic=!running(ui.thread()) && queued.length()==0 && op.equals("send") && !ui.current.isEmpty();
         if (optimistic) ui.starting(ui.current);
-        if (!running(ui.thread()) && queued.length()==0) ui.transcript.outgoing(message,null);
+        if (op.equals("steer")) ui.transcript.immediate("",message);
+        else if (!running(ui.thread()) && queued.length()==0) ui.transcript.outgoing(message,null);
         if (op.equals("steer")) ui.send(op,"text",message,"turn",str(ui.thread(),"turn"));
         else ui.send(op,"text",message,"project",ui.project.isEmpty()?"-":ui.project,"selection",sentSelection);
         update();
@@ -499,6 +519,7 @@ final class Composer extends LinearLayout {
             String key=sentKey;
             sentKey="";
             if (key.isEmpty()) return;
+            if (key.equals(ui.draftKey())) ui.transcript.delivered("",true);
             if (!sentNotes.isEmpty() && sentNotes.equals(a.saved("notes:"+key))) {
                 a.save("notes:"+key,"");
                 if (key.equals(ui.draftKey())) notes.load();
@@ -519,7 +540,9 @@ final class Composer extends LinearLayout {
                 }
             }
         } else if (id.equals(ui.current)) {
+            if ("steered".equals(type)) ui.transcript.delivered(str(m,"key"),true);
             queueKey="";
+            sendingQueued=false;
             for (int i=0;i<queued.length();i++) {
                 JSONObject item=queued.optJSONObject(i);
                 if (!str(item,"id").equals(str(m,"key"))) continue;
@@ -528,7 +551,7 @@ final class Composer extends LinearLayout {
                 break;
             }
             queue(queued);
-            ui.toast("withdrawn".equals(type)?"已撤回":"已发送到当前对话");
+            if ("withdrawn".equals(type)) ui.toast("已撤回");
         }
         update();
     }
@@ -536,12 +559,16 @@ final class Composer extends LinearLayout {
         String op=str(m,"op"), code=str(m,"code"), msg=str(m,"message");
         boolean same=sentKey.equals(ui.draftKey()) && !sentKey.isEmpty() && sentText.contentEquals(input.getText()) && sentNotes.equals(notes.serialized());
         if (op.isEmpty() || op.equals("send") || op.equals("steer") || op.equals("forkSend")) {
+            if (sentKey.equals(ui.draftKey())) ui.transcript.delivered("",false);
             if (optimistic && waiting()) ui.cancelStart(sentKey);
             if (sentKey.equals(ui.draftKey()) && queued.length()==0) ui.transcript.outgoing("",null);
             sentKey="";
         }
-        if (op.isEmpty() || op.equals("withdraw") || op.equals("sendNow") || op.equals("startQueued")) {
+        if (op.isEmpty() || (str(m,"id").equals(ui.current) &&
+                (op.equals("withdraw") || op.equals("sendNow") || op.equals("startQueued")))) {
+            if (sendingQueued) ui.transcript.delivered(queueKey,false);
             queueKey="";
+            sendingQueued=false;
             if (code.equals("unconfirmed") && str(m,"id").equals(ui.current)) {
                 for (int i=0;i<queued.length();i++) {
                     JSONObject item=queued.optJSONObject(i);

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -17,7 +18,7 @@ FILE_EXT = "apk|pdf|zip|docx|xlsx|pptx|csv"
 MEDIA = re.compile(
     r"!?\[([^\]\n]{0,512})\]\(<?((?:[^()<>\r\n]|\([^()<>\r\n]*\)){1,2048}\.("
     + IMAGE_EXT + "|" + VIDEO_EXT + "|" + FILE_EXT + r"))>?\)", re.I)
-KEY = re.compile(r"#(image|video|file)-(\d{1,18})-(\d{1,9}|g|u\d{1,5})")
+KEY = re.compile(r"#(image|video|file)-(\d{1,18})-(\d{1,9}|g|v|u\d{1,5})")
 IMAGE_LIMIT = 64 * 1024 * 1024
 VIDEO_LIMIT = 1024 * 1024 * 1024
 
@@ -53,7 +54,7 @@ def kind(match):
     return "video" if re.fullmatch(VIDEO_EXT, match[3], re.I) else "image"
 
 
-def media_links(text, ordinal):
+def media_links(text, ordinal, *, inline_media=True):
     for m in MEDIA.finditer(text):
         if re.match(r"^(?:https?:|//|data:)", m[2], re.I):
             continue
@@ -61,7 +62,67 @@ def media_links(text, ordinal):
             yield m.start(), m.end(), f"[{m[1] or '下载文件'}](#file-{ordinal}-{m.start()})"
             continue
         label = m[1] or ("视频" if kind(m) == "video" else "图片")
-        yield m.start(), m.end(), f"\n\n![{label}](#{kind(m)}-{ordinal}-{m.start()})\n\n"
+        link = f"[{label}](#{kind(m)}-{ordinal}-{m.start()})"
+        # Plain links in a sentence or table must not split the surrounding text.
+        before = text[text.rfind("\n", 0, m.start())+1:m.start()]
+        end = text.find("\n", m.end())
+        after = text[m.end():end if end >= 0 else None]
+        inline = inline_media and ("|" in before or not m[0].startswith("!") and (before.strip() or after.strip()))
+        yield m.start(), m.end(), link if inline else f"\n\n!{link}\n\n"
+
+
+@lru_cache(maxsize=32)
+def view_offsets(path, first, offset, turn, views):
+    # Match only images actually shown by ImageView. Keep offsets, not the image data.
+    expected = dict(views)
+    offsets = {}
+    batch = []
+    call = None
+    with open(path, "rb") as log:
+        log.seek(offset)
+        for ordinal, raw in enumerate(log, first):
+            header = raw[:256]
+            if ordinal > first and b'"type":"task_started"' in header:
+                break
+            if b'"type":"custom_tool_call"' in header:
+                payload = json.loads(raw)["payload"]
+                call = payload.get("call_id") if payload.get("name") == "exec" else None
+                batch = []
+            elif ordinal in expected and call:
+                payload = json.loads(raw)["payload"]
+                item = payload.get("item", {})
+                if (payload.get("turn_id") == turn and item.get("type") == "ImageView"
+                        and item.get("id") == expected[ordinal]):
+                    batch.append(ordinal)
+            elif batch and b'"type":"custom_tool_call_output"' in header:
+                payload = json.loads(raw)["payload"]
+                if payload.get("call_id") == call:
+                    for index, number in enumerate(batch):
+                        offsets[number] = (offset, call, index, len(batch))
+                    batch = []
+            if ordinal >= views[-1][0] and not batch:
+                break
+            offset += len(raw)
+    return offsets
+
+
+def inspected_image(path, first, offset, turn, views, ordinal):
+    position = view_offsets(path, first, offset, turn, views).get(ordinal)
+    if not position:
+        raise ValueError("聊天中没有保存这张图片。")
+    start, call, index, count = position
+    with open(path, "rb") as log:
+        log.seek(start)
+        payload = json.loads(log.readline())["payload"]
+    output = payload.get("output")
+    if (payload.get("type") == "custom_tool_call_output" and payload.get("call_id") == call
+            and isinstance(output, list)):
+        images = [part.get("image_url") for part in output if isinstance(part, dict) and part.get("type") == "input_image"]
+        if len(images) == count and isinstance(images[index], str) and images[index].startswith("data:image/"):
+            data = images[index].partition(",")[2]
+            if len(data) <= 4*((IMAGE_LIMIT+2)//3):
+                return io.BytesIO(base64.b64decode(data, validate=True))
+    raise ValueError("聊天图片已失效。")
 
 
 def resolve(home, tid, cwd, key, item):
@@ -83,6 +144,10 @@ def resolve(home, tid, cwd, key, item):
                 return file
         if item.get("result"):
             return io.BytesIO(base64.b64decode(item["result"], validate=True))
+    if media == "image" and pos == "v" and item["type"] == "imageView":
+        if item.get("projection"):
+            return inspected_image(*item["projection"])
+        return safe_path(cwd, item["path"])
     if media == "image" and pos.startswith("u") and item["type"] == "userMessage":
         index = int(pos[1:])
         if index < len(item["content"]):
@@ -149,21 +214,33 @@ def prepare(home, tid, cwd, key, item, preview):
 async def serve(db, request, writer):
     tid, key = request.get("id"), request.get("key")
     try:
-        if not isinstance(key, str) or not KEY.fullmatch(key):
+        if not isinstance(key, str) or not (match := KEY.fullmatch(key)):
             raise ValueError("无效的媒体链接。")
+        ordinal = int(match[2])
         record = db.history.execute("""
-            SELECT item_json FROM thread_items WHERE thread_id=? AND rollout_ordinal=?
-            AND item_type IN ('agentMessage','userMessage','imageGeneration')""",
-            (tid, int(KEY.fullmatch(key)[2]))).fetchone()
-        cwd = db.state.execute("SELECT cwd FROM threads WHERE id=? AND archived=0", (tid,)).fetchone()
+            SELECT item_json,turn_id FROM thread_items WHERE thread_id=? AND rollout_ordinal=?
+            AND item_type IN ('agentMessage','userMessage','imageGeneration','imageView')""",
+            (tid, ordinal)).fetchone()
+        cwd = db.state.execute("SELECT cwd,rollout_path FROM threads WHERE id=? AND archived=0", (tid,)).fetchone()
         if not record or not cwd:
             raise ValueError("聊天或附件已失效。")
-        stream, size, ext = await asyncio.to_thread(prepare, db.home, tid, cwd[0], key,
-                                                   json.loads(record[0]), request.get("preview") is True)
+        item = json.loads(record[0])
+        if item["type"] == "imageView":
+            item = dict(type="imageView", path=item["path"])
+            start = db.history.execute("""
+                SELECT rollout_ordinal,rollout_byte_offset FROM thread_turns
+                WHERE thread_id=? AND turn_id=?""", (tid, record[1])).fetchone()
+            if start and cwd[1] and start[1] is not None:
+                views = tuple(map(tuple, db.history.execute("""
+                    SELECT rollout_ordinal,item_id FROM thread_items
+                    WHERE thread_id=? AND turn_id=? AND item_type='imageView' ORDER BY rollout_ordinal""",
+                    (tid, record[1]))))
+                item["projection"] = (cwd[1], *start, record[1], views, ordinal)
+        stream, size, ext = await asyncio.to_thread(prepare, db.home, tid, cwd[0], key, item, request.get("preview") is True)
         header = dict(type="media", size=size, ext=ext)
         if key.startswith("#file-"):
             header["name"] = Path(stream.name).name
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+    except (OSError, ValueError, KeyError, Image.DecompressionBombError) as exc:
         message = str(exc) if type(exc) is ValueError else "无法读取媒体，请检查电脑上的文件。"
         writer.write((json.dumps(dict(type="error", message=message))+"\n").encode())
         await writer.drain()

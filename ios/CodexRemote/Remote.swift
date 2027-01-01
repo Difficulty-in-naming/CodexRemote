@@ -30,6 +30,9 @@ struct PlayNote: Codable, Equatable, Identifiable {
     @Published private(set) var status = "正在连接电脑…"
     @Published private(set) var rows: [Packet] = []
     @Published private(set) var turns: [Packet] = []
+    @Published private(set) var loading = false
+    private var recent: [(id:String, latest:Packet)] = []
+    private var showingPreview = false
     @Published private(set) var current = ""
     @Published private(set) var project = ""
     @Published private(set) var queued: [Packet] = []
@@ -48,6 +51,16 @@ struct PlayNote: Codable, Equatable, Identifiable {
     @Published private(set) var suggested = ""
     @Published private(set) var waiting = false
     @Published private(set) var queueKey = ""
+    struct Delivery: Identifiable {
+        let id = UUID()
+        let key: String
+        let text: String
+        let turn: String
+        let previous: Int
+        var confirmed = false
+    }
+    @Published private(set) var deliveries: [Delivery] = []
+    @Published private(set) var sendingQueued = false
     @Published var following = true
     @Published var error = ""
     @Published var conflict = ""
@@ -185,8 +198,9 @@ struct PlayNote: Codable, Equatable, Identifiable {
         route = ""
         status = "正在连接电脑…"
         starts.removeAll()
+        recent.removeAll()
         pendingQuestions.removeAll()
-        if waiting { error = "请回到原电脑核对发送记录后再重试" }
+        if waiting || sendingQueued { error = "请回到原电脑核对发送记录后再重试" }
         pair = next
         computerName = next?.label ?? ""
         rows = []
@@ -230,7 +244,9 @@ struct PlayNote: Codable, Equatable, Identifiable {
         conflict = ""
         menu = [:]
         queueKey = ""
-        if waiting { error = "连接中断，请核对记录后再发送" }
+        if waiting || sendingQueued { error = "连接中断，请核对记录后再发送" }
+        deliveries.removeAll()
+        sendingQueued = false
         waiting = false
         ticket = ""
         suggested = ""
@@ -262,7 +278,11 @@ struct PlayNote: Codable, Equatable, Identifiable {
     private func reset(_ id: String, _ project: String) {
         current = id
         self.project = project
-        turns = []
+        turns = recent.filter { $0.id == id }.map(\.latest)
+        showingPreview = !turns.isEmpty
+        loading = !id.isEmpty && !showingPreview
+        deliveries.removeAll()
+        sendingQueued = false
         queued = []
         menu = [:]
         usage = [:]
@@ -289,12 +309,17 @@ struct PlayNote: Codable, Equatable, Identifiable {
     func open(_ id: String, project: String = "") {
         pending = ""
         if !id.isEmpty && current == id { return }
+        if !current.isEmpty, !chat.isEmpty, let latest = turns.last {
+            recent.removeAll { $0.id == current }
+            recent.insert((current,latest),at:0)
+            if recent.count > 6 { recent.removeLast() }
+        }
         reset(id,project)
         unread.remove(id)
         defaults.removeObject(forKey: key("dot",id))
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
         if connected && active {
-            send("open")
+            send("open",["recent":!id.isEmpty])
             if inChat { send("models") }
         }
     }
@@ -346,16 +371,52 @@ struct PlayNote: Codable, Equatable, Identifiable {
         sentMessage = value
         sentModel = inherit || chat.running || !queued.isEmpty ? [:] : selection
         var packet: Packet = ["text":value, "project":project.isEmpty ? "-" : project]
-        if op == "steer" { packet["turn"] = chat.string("turn") }
+        if op == "steer" {
+            packet["turn"] = chat.string("turn")
+            immediate("",value)
+        }
         if !sentModel.isEmpty { packet["selection"] = sentModel }
         send(op,packet)
     }
 
     func queueAction(_ id: String, now: Bool) {
-        guard connected, queueKey.isEmpty else { return }
+        guard connected, queueKey.isEmpty, let item = queued.first(where:{ $0.rowID == id }) else { return }
         queueKey = id
+        sendingQueued = now
+        if now {
+            follow(true)
+            immediate(id,item.string("text"))
+        }
         let action = pausedQueue ? "startQueued" : "sendNow"
         send(now ? action : "withdraw",["key":id, "turn":chat.string("turn")])
+    }
+
+    private func occurrences(_ text: String) -> Int {
+        guard let turn = turns.last else { return 0 }
+        let messages = turn["user"] as? [String] ?? []
+        return messages.filter { $0 == text }.count + turn.objects("steps").filter {
+            $0["source"] == nil && $0.string("message") == text
+        }.count
+    }
+
+    private func immediate(_ key: String, _ message: String) {
+        let text = message.trimmingCharacters(in:.whitespacesAndNewlines)
+        let previous = occurrences(text) + deliveries.filter { $0.text == text }.count
+        deliveries.append(Delivery(key:key,text:text,turn:chat.string("turn"),previous:previous))
+    }
+
+    private func delivered(_ key: String, success: Bool) {
+        guard let i = deliveries.firstIndex(where:{ !$0.confirmed && $0.key == key }) else { return }
+        if success { deliveries[i].confirmed = true }
+        else { deliveries.remove(at:i) }
+    }
+
+    private func reconcile() {
+        guard !deliveries.isEmpty, let turn = turns.last else { return }
+        let advanced = turn.rowID == chat.string("turn") && !(turn["user"] as? [String] ?? []).isEmpty
+        deliveries = deliveries.filter {
+            $0.turn == turn.rowID ? occurrences($0.text) <= $0.previous : !advanced
+        }
     }
 
     func answer(_ key: String, values: [Any]) {
@@ -441,6 +502,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
         }
         var byID: [String:Packet] = Dictionary(uniqueKeysWithValues:(initial ? [] : rows).map { ($0.rowID,$0) })
         for id in msg["removed"] as? [String] ?? [] {
+            recent.removeAll { $0.id == id }
             byID[id] = nil
             starts[id] = nil
             unread.remove(id)
@@ -482,6 +544,11 @@ struct PlayNote: Codable, Equatable, Identifiable {
     private func page(_ msg: Packet, older: Bool) {
         let incoming = msg.objects("turns")
         if !older {
+            loading = false
+            if showingPreview {
+                turns = []
+                showingPreview = false
+            }
             revision = msg.integer("revision")
             live = msg["live"] as? Packet
             updateQueue(msg.objects("queue"))
@@ -494,6 +561,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
         var byID = Dictionary(uniqueKeysWithValues: turns.map { ($0.rowID,$0) })
         for t in incoming { byID[t.rowID] = t }
         turns = byID.values.sorted { $0.integer("seq") < $1.integer("seq") }
+        if !older { reconcile() }
     }
 
     private func apply(_ m: Packet) {
@@ -521,6 +589,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
             live = part
         }
         turns[turns.count-1] = t
+        reconcile()
         revision += 1
     }
 
@@ -582,6 +651,7 @@ struct PlayNote: Codable, Equatable, Identifiable {
             }
         case "sent":
             guard waiting else { return }
+            if sentKey == draftID { delivered("",success:true) }
             waiting = false
             if sentKey == draftID && sentText == draft { draft = "" }
             if defaults.string(forKey:key("draft",sentKey)) == sentText { defaults.removeObject(forKey:key("draft",sentKey)) }
@@ -608,21 +678,29 @@ struct PlayNote: Codable, Equatable, Identifiable {
         case "withdrawn","steered":
             if let start = starts[id], !start.queuedID.isEmpty && start.queuedID == m.string("key") { starts[id] = nil }
             guard current == id else { return }
+            if type == "steered" { delivered(m.string("key"),success:true) }
             queueKey = ""
+            sendingQueued = false
             if type == "withdrawn", draft.isEmpty, let item = queued.first(where: { $0.rowID == m.string("key") }) {
                 draft = item.string("text")
             }
             updateQueue(queued.filter { $0.rowID != m.string("key") })
         case "error":
             let op = m.string("op")
+            if op == "open" && current == id { loading = false }
             if op == "send" || op == "steer" || op == "forkSend" {
+                if op == "steer" && sentKey == draftID { delivered("",success:false) }
                 if waiting && op == "send" && starts[sentKey]?.text == sentMessage {
                     starts[sentKey] = nil
                 }
                 waiting = false
             }
             if op == "answer" && current == id { answering = false }
-            if op == "withdraw" || op == "sendNow" || op == "startQueued" { queueKey = "" }
+            if current == id && (op == "withdraw" || op == "sendNow" || op == "startQueued") {
+                if sendingQueued { delivered(queueKey,success:false) }
+                queueKey = ""
+                sendingQueued = false
+            }
             if current == id, m.string("code") == "unconfirmed", let item = queued.first(where: { $0.rowID == m.string("key") }) {
                 draft += (draft.isEmpty ? "" : "\n")+item.string("text")
             }

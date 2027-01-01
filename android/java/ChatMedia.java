@@ -9,6 +9,7 @@ import android.os.Build;
 import android.util.LruCache;
 import android.view.*;
 import android.widget.*;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -39,7 +40,7 @@ final class ChatMedia {
     }
 
     static boolean valid(String key) {
-        return key.matches("#(image|video)-[0-9]{1,18}-([0-9]{1,9}|g|u[0-9]{1,5})");
+        return key.matches("#(image|video)-[0-9]{1,18}-([0-9]{1,9}|g|v|u[0-9]{1,5})");
     }
 
     void add(LinearLayout box,String key,String label) {
@@ -56,6 +57,22 @@ final class ChatMedia {
             p.setMargins(0,ui.dp(7),0,ui.dp(7));
             box.addView(tile,p);
         }
+    }
+
+    void gallery(LinearLayout box,JSONArray keys) {
+        HorizontalScrollView strip=new HorizontalScrollView(ui.a);
+        strip.setHorizontalScrollBarEnabled(false);
+        LinearLayout row=ui.row();
+        for (int i=0;i<keys.length();i++) {
+            String key=keys.optString(i);
+            if (!valid(key)) continue;
+            if (row.getChildCount()>0) ui.space(row,4);
+            Thumb tile=new Thumb(key,"已检查的图像");
+            tile.note.setText("…");
+            row.addView(tile,ui.dp(108),ui.dp(82));
+        }
+        strip.addView(row);
+        box.addView(strip,FILL,FIT);
     }
 
     void refresh() {
@@ -114,6 +131,13 @@ final class ChatMedia {
             image.setImageDrawable(null);
         }
         void display(Bitmap bitmap) {
+            if (key.endsWith("-v")) {
+                int width=Math.max(ui.dp(40),Math.round(ui.dp(82)*(float)bitmap.getWidth()/bitmap.getHeight()));
+                if (getLayoutParams().width!=width) {
+                    getLayoutParams().width=width;
+                    requestLayout();
+                }
+            }
             image.setImageBitmap(bitmap);
             note.setVisibility(GONE);
         }
@@ -288,7 +312,7 @@ final class ChatMedia {
         return new BitmapDrawable(ui.getResources(),bitmap);
     }
 
-    private void open(String key,String label,boolean video) {
+    void open(String key,String label,boolean video) {
         if (!ui.connected) { ui.toast("请先连接电脑"); return; }
         Dialog dialog=new Dialog(ui.a,android.R.style.Theme_Material_NoActionBar_Fullscreen);
         viewer=dialog;

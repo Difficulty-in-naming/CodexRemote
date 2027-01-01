@@ -77,6 +77,20 @@ class Views extends LinearLayout {
         click(v,action);
         return v;
     }
+    ImageView inlineTool(int res,String label,Runnable action) {
+        ImageView v=symbol(res,15,MUTED);
+        v.setContentDescription(label);
+        v.setTooltipText(label);
+        v.setLayoutParams(new LayoutParams(dp(36),dp(36)));
+        pad(v,10,10);
+        click(v,action);
+        return v;
+    }
+    void copy(String label,String value) {
+        a.getSystemService(android.content.ClipboardManager.class)
+                .setPrimaryClip(android.content.ClipData.newPlainText(label,value));
+        if (android.os.Build.VERSION.SDK_INT<33) toast("已复制"+label);
+    }
     void divider(LinearLayout parent,int inset) {
         View rule=new View(a);
         rule.setBackgroundColor(0xff38383b);
@@ -201,6 +215,10 @@ class Views extends LinearLayout {
         final LinearLayout[] pages;
 
         Sheet(String heading,String close,float fraction,String... tabs) {
+            this(heading,close,fraction,560,tabs);
+        }
+
+        Sheet(String heading,String close,float fraction,int maxWidth,String... tabs) {
             super(a,R.style.Sheet);
             setTitle(heading);
             setCanceledOnTouchOutside(true);
@@ -210,10 +228,10 @@ class Views extends LinearLayout {
             LinearLayout panel=new LinearLayout(a) {
                 protected void onConfigurationChanged(android.content.res.Configuration config) {
                     super.onConfigurationChanged(config);
-                    window.setLayout(Math.min(dp(560),getResources().getDisplayMetrics().widthPixels),FIT);
+                    window.setLayout(Math.min(dp(maxWidth),getResources().getDisplayMetrics().widthPixels),FIT);
                 }
                 protected void onMeasure(int w,int h) {
-                    int width=Math.min(dp(560),MeasureSpec.getSize(w));
+                    int width=Math.min(dp(maxWidth),MeasureSpec.getSize(w));
                     int height=Math.min(MeasureSpec.getSize(h),(int)(getResources().getDisplayMetrics().heightPixels*fraction));
                     super.onMeasure(MeasureSpec.makeMeasureSpec(width,MeasureSpec.EXACTLY),
                             MeasureSpec.makeMeasureSpec(height,MeasureSpec.AT_MOST));
@@ -265,7 +283,7 @@ class Views extends LinearLayout {
             if (tabs.length==0) panel.addView(scroller(body),FILL,FIT);
             else addTabs(panel,tabs);
             setContentView(panel);
-            window.setLayout(Math.min(dp(560),getResources().getDisplayMetrics().widthPixels),FIT);
+            window.setLayout(Math.min(dp(maxWidth),getResources().getDisplayMetrics().widthPixels),FIT);
         }
 
         private ScrollView scroller(LinearLayout content) {

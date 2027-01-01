@@ -512,7 +512,7 @@ public class Link extends Service {
             boolean release = getPackageName().equals("studio.minigames.codexremote");
             long since = foreground() ? 0 : prefs.getLong("sync", Long.MAX_VALUE);
             write(s, "{\"token\":"+JSONObject.quote(parts[4])+",\"release\":"+release+
-                     ",\"compact\":true,\"media\":true,\"questions\":true,\"routes\":true,\"since\":"+since+"}");
+                     ",\"compact\":true,\"media\":true,\"inlineMedia\":true,\"questions\":true,\"routes\":true,\"since\":"+since+"}");
             return s;
         } catch (Exception ex) { close(s); throw ex; }
     }

@@ -10,9 +10,11 @@ import android.widget.*;
 import org.commonmark.node.*;
 import org.commonmark.parser.Parser;
 import org.commonmark.ext.gfm.tables.TableBlock;
+import org.commonmark.ext.gfm.tables.TableCell;
 import org.commonmark.ext.gfm.tables.TableHead;
 import org.commonmark.ext.gfm.tables.TablesExtension;
 import org.commonmark.ext.gfm.strikethrough.*;
+import java.util.ArrayList;
 import java.util.Arrays;
 
 final class Markup {
@@ -22,18 +24,39 @@ final class Markup {
 
     Markup(NativeUi ui) { this.ui=ui; }
 
-    private TextView paragraph(CharSequence body) {
-        TextView v=ui.text(body,ui.font,0xffeeeeee);
+    private TextView paragraph(SpannableStringBuilder body) {
+        TextView v=ui.text("",ui.font,0xffdfdfdf);
+        // Paint behind the laid-out lines instead of turning long paths into unbreakable spans.
+        for (TypefaceSpan code:body.getSpans(0,body.length(),TypefaceSpan.class)) {
+            int from=body.getSpanStart(code), to=body.getSpanEnd(code);
+            LineBackgroundSpan background=(canvas,paint,left,right,top,base,bottom,text,start,end,line)->{
+                Layout layout=v.getLayout();
+                float a=from<=start?layout.getLineLeft(line):layout.getPrimaryHorizontal(from);
+                float b=to>=end?layout.getLineRight(line):layout.getPrimaryHorizontal(to);
+                float radius=ui.dp(4);
+                int original=paint.getColor();
+                paint.setColor(0xff2d2f32);
+                canvas.drawRoundRect(Math.min(a,b)-ui.dp(2),base+paint.ascent(),
+                        Math.max(a,b)+ui.dp(2),base+paint.descent(),radius,radius,paint);
+                paint.setColor(original);
+            };
+            body.setSpan(background,from,to,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        v.setText(body);
         Views.lineHeight(v,1.60f);
         v.setTextIsSelectable(true);
         v.setMovementMethod(LinkMovementMethod.getInstance());
-        if (body instanceof Spanned && ((Spanned)body).getSpans(0,body.length(),WebLink.class).length>0)
+        if (body.getSpans(0,body.length(),WebLink.class).length>0)
             v.setOnTouchListener(new LinkTouch(v));
         v.setLinkTextColor(0xff36acff);
         return v;
     }
 
     void render(LinearLayout box,String source,boolean links) {
+        render(box,source,links,"");
+    }
+
+    void render(LinearLayout box,String source,boolean links,String stamp) {
         box.removeAllViews();
         if (source.isEmpty()) return;
         Node doc=parser.parse(source);
@@ -50,25 +73,56 @@ final class Markup {
                 }
             }
             View view;
-            if (block instanceof TableBlock) view=table(block,links);
+            if (block instanceof TableBlock) view=table(block,links,false);
             else if (block instanceof ThematicBreak) {
+                ui.space(box,12);
                 ui.divider(box,0);
+                ui.space(box,24);
                 continue;
             } else {
                 SpannableStringBuilder body=new SpannableStringBuilder();
                 visit(block,body,links);
                 if (body.length()==0) continue;
+                if (block.getNext()==null && block instanceof Paragraph && !stamp.isEmpty()) {
+                    int start=body.length();
+                    body.append("   ").append(stamp);
+                    body.setSpan(new ForegroundColorSpan(Views.MUTED),start,body.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    body.setSpan(new RelativeSizeSpan(.86f),start,body.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
                 TextView v=paragraph(body);
                 if (block instanceof FencedCodeBlock || block instanceof IndentedCodeBlock) {
+                    if (body.charAt(body.length()-1)=='\n') body.delete(body.length()-1,body.length());
+                    v.setText(body);
                     v.setTypeface(Typeface.MONOSPACE);
-                    v.setTextSize(Math.max(12,ui.font*.93f));
-                    Views.lineHeight(v,1.55f);
-                    ui.pad(v,13,13);
+                    v.setTextSize(Math.max(12,ui.font*.86f));
+                    Views.lineHeight(v,1.65f);
+                    v.setPadding(ui.dp(20),0,ui.dp(20),ui.dp(16));
                     HorizontalScrollView scroll=new HorizontalScrollView(ui.a);
-                    scroll.setBackground(ui.rounded(0xff222222,12));
                     scroll.addView(v);
-                    view=scroll;
+                    LinearLayout code=ui.column();
+                    code.setBackground(ui.outlined(0xff282a2d,0xff303235,18));
+                    String info=block instanceof FencedCodeBlock?((FencedCodeBlock)block).getInfo():"";
+                    String label=info==null || info.isEmpty() || info.equals("text")?"纯文本":info;
+                    TextView language=ui.text("‹/›   "+label,Math.max(12,ui.font-1),0xffdfdfdf);
+                    LinearLayout tools=ui.row();
+                    tools.setPadding(ui.dp(20),ui.dp(6),ui.dp(7),ui.dp(6));
+                    ui.flex(tools,language);
+                    ImageView wrap=ui.inlineTool(R.drawable.ic_wrap,"启用自动换行",()->{
+                        boolean enabled=v.getMaxWidth()==Integer.MAX_VALUE;
+                        v.setMaxWidth(enabled?scroll.getWidth():Integer.MAX_VALUE);
+                        scroll.scrollTo(0,0);
+                        View button=tools.getChildAt(1);
+                        button.setContentDescription(enabled?"停用自动换行":"启用自动换行");
+                        button.setTooltipText(button.getContentDescription());
+                    });
+                    v.setMaxWidth(Integer.MAX_VALUE);
+                    tools.addView(wrap);
+                    tools.addView(ui.inlineTool(R.drawable.ic_copy,"复制代码",()->ui.copy("代码",body.toString())));
+                    code.addView(tools,Views.FILL,Views.FIT);
+                    code.addView(scroll,Views.FILL,Views.FIT);
+                    view=code;
                 } else {
+                    v.setLetterSpacing(.018f);
                     if (block instanceof BlockQuote) {
                         v.setTextColor(0xffbbbbbb);
                         ui.pad(v,0,2);
@@ -78,50 +132,88 @@ final class Markup {
                 }
             }
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Views.FILL,Views.FIT);
-            if (block instanceof Heading && block.getPrevious()!=null) lp.topMargin=ui.dp(7);
-            lp.bottomMargin=block.getNext()!=null?ui.dp(block instanceof Heading?10:13):0;
+            if (block instanceof Heading && block.getPrevious()!=null) lp.topMargin=ui.dp(4);
+            if (block.getNext()!=null) lp.bottomMargin=ui.dp(block instanceof Heading?8:block instanceof Paragraph?19:16);
             box.addView(view,lp);
         }
     }
 
-    private View table(Node block,boolean links) {
+    private View table(Node block,boolean links,boolean expanded) {
         TableLayout table=new TableLayout(ui.a);
-        table.setStretchAllColumns(true);
+        StringBuilder copy=new StringBuilder();
+        ArrayList<Integer> widths=new ArrayList<>();
         android.graphics.Paint rule=new android.graphics.Paint();
-        rule.setColor(0xff414141);
         rule.setStrokeWidth(Math.max(1,ui.dp(.65f)));
         for (Node part=block.getFirstChild();part!=null;part=part.getNext()) {
+            boolean header=part instanceof TableHead;
             for (Node row=part.getFirstChild();row!=null;row=row.getNext()) {
+                if (copy.length()>0) copy.append('\n');
                 TableRow cells=new TableRow(ui.a) {
                     protected void dispatchDraw(android.graphics.Canvas canvas) {
                         super.dispatchDraw(canvas);
-                        if (getTop()>0) canvas.drawLine(0,0,getWidth(),0,rule);
-                        for (int i=1;i<getChildCount();i++) {
-                            int x=getChildAt(i).getLeft();
-                            canvas.drawLine(x,0,x,getHeight(),rule);
+                        if (getTop()>0) {
+                            rule.setColor(getTop()==table.getChildAt(0).getHeight()?0xff3d3f42:0xff25272a);
+                            canvas.drawLine(0,0,getWidth(),0,rule);
                         }
                     }
                 };
                 for (Node cell=row.getFirstChild();cell!=null;cell=cell.getNext()) {
+                    int col=cells.getChildCount();
                     SpannableStringBuilder value=new SpannableStringBuilder();
                     visit(cell,value,links);
+                    if (col>0) copy.append('\t');
+                    copy.append(value.toString().replace("\ufffc\u00a0",""));
                     TextView v=paragraph(value);
-                    v.setTextSize(Math.max(12,ui.font*.93f));
-                    Views.lineHeight(v,1.55f);
-                    ui.pad(v,11,9);
-                    v.setMinWidth(ui.dp(76));
-                    v.setMaxWidth(ui.dp(250));
-                    if (part instanceof TableHead) v.setTypeface(Typeface.DEFAULT_BOLD);
+                    v.setTextSize(Math.max(12,ui.font*.86f));
+                    Views.lineHeight(v,1.75f);
+                    int pad=header?7:10;
+                    v.setPadding(0,ui.dp(pad),cell.getNext()==null?0:ui.dp(16),ui.dp(pad));
+                    v.setMinimumHeight(ui.dp(header?30:41));
+                    TableCell.Alignment alignment=((TableCell)cell).getAlignment();
+                    int gravity=alignment==TableCell.Alignment.RIGHT?Gravity.END:
+                            alignment==TableCell.Alignment.CENTER?Gravity.CENTER_HORIZONTAL:Gravity.START;
+                    v.setGravity(gravity|Gravity.CENTER_VERTICAL);
+                    if (header) {
+                        v.setTypeface(Typeface.DEFAULT_BOLD);
+                        v.setTextIsSelectable(false);
+                        v.setMovementMethod(null);
+                        v.setTooltipText("表格操作");
+                        v.setOnClickListener(ignored->{
+                            Views.Sheet menu=ui.new Sheet("表格操作","取消",.55f);
+                            menu.item("复制表格","",R.drawable.ic_copy,false,()->ui.copy("表格",copy.toString()));
+                            if (!expanded) menu.item("展开表格","",R.drawable.ic_expand,false,()->{
+                                Views.Sheet sheet=ui.new Sheet("表格","关闭",.95f,1080);
+                                sheet.body.addView(table(block,links,true),Views.FILL,Views.FIT);
+                                sheet.show();
+                            });
+                            menu.show();
+                        });
+                    }
+                    if (col==widths.size()) widths.add(ui.dp(expanded?160:130));
+                    int natural=(int)Math.ceil(Layout.getDesiredWidth(value,v.getPaint()))+ui.dp(cell.getNext()==null?12:24);
+                    widths.set(col,Math.max(widths.get(col),Math.min(ui.dp(expanded?420:260),natural)));
                     cells.addView(v);
                 }
                 table.addView(cells);
             }
         }
-        HorizontalScrollView scroll=new HorizontalScrollView(ui.a);
-        scroll.setFillViewport(true);
-        scroll.setBackground(ui.rounded(0xff242424,14));
-        scroll.setForeground(ui.outlined(0,0xff444444,14));
-        scroll.setClipToOutline(true);
+        HorizontalScrollView scroll=new HorizontalScrollView(ui.a) {
+            @Override protected void onMeasure(int w,int h) {
+                int ideal=0;
+                for (int width:widths) ideal+=width;
+                int target=Math.max(MeasureSpec.getSize(w),expanded?ideal:ui.dp(110)*widths.size());
+                int used=0;
+                for (int col=0;col<widths.size();col++) {
+                    int column=col==widths.size()-1?target-used:Math.round((float)widths.get(col)*target/ideal);
+                    used+=column;
+                    for (int i=0;i<table.getChildCount();i++) {
+                        TextView cell=(TextView)((TableRow)table.getChildAt(i)).getChildAt(col);
+                        if (cell!=null && cell.getMaxWidth()!=column) cell.setWidth(column);
+                    }
+                }
+                super.onMeasure(w,h);
+            }
+        };
         scroll.addView(table);
         return scroll;
     }
@@ -197,6 +289,18 @@ final class Markup {
         } else if (key.matches("#file-\\d{1,18}-\\d{1,9}")) {
             icon=R.drawable.ic_file;
             span=new BlueLink(){ public void onClick(View v) { ui.media.saveFile(key); } };
+        } else if (ChatMedia.valid(key)) {
+            icon=R.drawable.ic_images;
+            String label=b.subSequence(start,b.length()).toString();
+            span=new BlueLink(){
+                public void onClick(View v) { ui.media.open(key,label,key.startsWith("#video-")); }
+            };
+        } else if (key.matches("(?i)(?:[a-z]:)?/(?!/).+\\.(?:exe|json)")) {
+            boolean json=key.toLowerCase(java.util.Locale.ROOT).endsWith(".json");
+            icon=json?R.drawable.ic_braces:R.drawable.ic_file;
+            span=new BlueLink(){
+                public void onClick(View v) { ui.toast(json?"请在电脑端打开此文件":"请在电脑端打开此程序"); }
+            };
         } else {
             Uri url=WebPage.address(key);
             if (url==null) return;
@@ -228,12 +332,15 @@ final class Markup {
         if (b.length()==start) return;
         Object style=null;
         if (n instanceof StrongEmphasis || n instanceof Heading) style=new StyleSpan(Typeface.BOLD);
-        if (n instanceof Heading) b.setSpan(new RelativeSizeSpan(1.15f),start,b.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        if (n instanceof Heading) {
+            int level=((Heading)n).getLevel();
+            float size=level==1?1.43f:level==2?1.25f:1.1f;
+            b.setSpan(new RelativeSizeSpan(size),start,b.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
         if (n instanceof Emphasis) style=new StyleSpan(Typeface.ITALIC);
         if (n instanceof Strikethrough) style=new StrikethroughSpan();
         if (n instanceof Code) {
             style=new TypefaceSpan("monospace");
-            b.setSpan(new BackgroundColorSpan(0xff313133),start,b.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             b.setSpan(new RelativeSizeSpan(.93f),start,b.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         if (n instanceof BlockQuote) style=new QuoteSpan(0xff666666);

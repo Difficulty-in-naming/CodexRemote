@@ -14,6 +14,10 @@ from server import Bridge, Codex, line, linked_session
 from models import auto_rules, choose, LEVELS
 
 
+FULL = dict(approvalPolicy="never", sandboxPolicy={"type": "dangerFullAccess"})
+RESTRICTED = dict(approvalPolicy="on-request", permissions=":read-only")
+
+
 class Desktop(Codex):
     def unsubscribe(self, tid):
         # Keep the chat open between turns, as a desktop window does.
@@ -24,6 +28,32 @@ async def wait_unloaded(client, tid):
     async with asyncio.timeout(8):
         while tid in (await client.call("thread/loaded/list"))["data"]:
             await asyncio.sleep(.1)
+
+
+async def verify_turn(db, tid, turn, full=True):
+    # Check the actual running policy, not the request or the defaults for the next turn.
+    path = db.state.execute("SELECT rollout_path FROM threads WHERE id=?", (tid,)).fetchone()[0]
+    async with asyncio.timeout(5):
+        while True:
+            for line in Path(path).read_bytes().splitlines():
+                if b'"type":"turn_context"' not in line[:100]:
+                    continue
+                header = json.loads(line)["payload"]
+                if header["turn_id"] == turn:
+                    assert header["approval_policy"] == ("never" if full else "on-request")
+                    assert header["sandbox_policy"]["type"] == ("danger-full-access" if full else "read-only")
+                    assert db.full_access(tid, turn) is full
+                    return
+            await asyncio.sleep(.03)
+
+
+async def verify_restored(owner, tid):
+    async with asyncio.timeout(5):
+        while owner.saved_access.get(tid):
+            await asyncio.sleep(.03)
+    info = await owner.resume(tid)
+    assert info["approvalPolicy"] == "on-request" and info["sandbox"]["type"] == "readOnly"
+    assert info["activePermissionProfile"]["id"] == ":read-only"
 
 
 async def linked_turn(bridge, tid, request):
@@ -51,7 +81,34 @@ async def linked_turn(bridge, tid, request):
         assert status == ["桌面已联动"]
         await ws.send('{"method":"initialized"}')
         await call("thread/resume", threadId=tid, excludeTurns=True)
-        turn = (await call("turn/start", threadId=tid, input=[dict(type="text", text="desktop")]))["turn"]["id"]
+        await call("thread/settings/update", threadId=tid, **RESTRICTED)
+        limited = (await call("turn/start", threadId=tid, input=[dict(type="text", text="restricted")]))["turn"]["id"]
+        await verify_turn(bridge.db, tid, limited, full=False)
+        assert (await request("steer", "blocked", turn=limited))["type"] == "error"
+        earlier = await call("thread/queue/add", threadId=tid, clientUserMessageId="restricted-desktop",
+                             input=[dict(type="text", text="keep restricted")])
+        prior = earlier["queuedSubmission"]["id"]
+        held = (await request("send", "held"))["queuedId"]
+        assert [m["text"] for m in bridge.db.queued(tid)] == ["keep restricted", "held"]
+        await verify_restored(bridge.codex.desktop, tid)
+        await call("thread/queue/reorder", threadId=tid, queuedSubmissionIds=[held, prior])
+        async with asyncio.timeout(5):
+            while not bridge.db.full_access(tid):
+                await asyncio.sleep(.02)
+        await call("thread/queue/reorder", threadId=tid, queuedSubmissionIds=[prior, held])
+        await verify_restored(bridge.codex.desktop, tid)
+        await call("thread/queue/delete", threadId=tid, queuedSubmissionId=prior)
+        async with asyncio.timeout(5):
+            while not bridge.db.full_access(tid):
+                await asyncio.sleep(.02)
+        assert (await request("sendNow", key=held, turn=limited))["type"] == "error"
+        assert bridge.db.queued(tid) == [dict(id=held, text="held")]
+        assert (await request("withdraw", key=held))["type"] == "withdrawn"
+        await verify_restored(bridge.codex.desktop, tid)
+        await call("turn/interrupt", threadId=tid, turnId=limited)
+        while tid in bridge.codex.desktop.running:
+            await asyncio.sleep(.02)
+        turn = (await call("turn/start", threadId=tid, input=[dict(type="text", text="desktop")], **FULL))["turn"]["id"]
         while tid not in bridge.codex.desktop.running:
             await asyncio.sleep(.02)
         bridge.last = 0
@@ -78,6 +135,7 @@ async def linked_turn(bridge, tid, request):
             while tid in bridge.codex.desktop.running or bridge.db.latest(tid)["status"] == "inProgress":
                 await asyncio.sleep(.02)
         assert not bridge.db.catalog({})[tid]["mobileStarted"]
+        await call("thread/settings/update", threadId=tid, **RESTRICTED)
         sent = await request("send", "from phone")
         assert sent == dict(type="sent", origin=tid, id=tid), sent
         async with asyncio.timeout(5):
@@ -86,6 +144,8 @@ async def linked_turn(bridge, tid, request):
         assert tid not in (await bridge.codex.call("thread/loaded/list"))["data"]
         assert (await call("thread/loaded/list"))["data"] == [tid]
         phone_turn = bridge.codex.desktop.running[tid]
+        await verify_turn(bridge.db, tid, phone_turn)
+        await verify_restored(bridge.codex.desktop, tid)
         bridge.last = 0
         row = bridge.refresh()[tid]
         assert row["turn"] == phone_turn and row["mobileStarted"] and row["canSteer"]
@@ -94,6 +154,7 @@ async def linked_turn(bridge, tid, request):
         assert [q["id"] for q in bridge.db.queued(tid)] == [key]
         assert (await request("sendNow", key=key, turn=phone_turn))["type"] == "steered"
         assert not bridge.db.queued(tid) and bridge.codex.desktop.running[tid] == phone_turn
+        await verify_restored(bridge.codex.desktop, tid)
         await call("turn/interrupt", threadId=tid, turnId=phone_turn)
         while tid in bridge.codex.desktop.running:
             await asyncio.sleep(.02)
@@ -101,11 +162,19 @@ async def linked_turn(bridge, tid, request):
         assert back["turn"]["id"] != phone_turn
         while bridge.codex.desktop.running.get(tid) != back["turn"]["id"]:
             await asyncio.sleep(.02)
-        await call("turn/interrupt", threadId=tid, turnId=back["turn"]["id"])
-        while tid in bridge.codex.desktop.running:
-            await asyncio.sleep(.02)
+        await verify_turn(bridge.db, tid, back["turn"]["id"], full=False)
+        disconnect = (await request("send", "pending at disconnect"))["queuedId"]
+        linked = bridge.codex.desktop
+        assert linked.saved_access[tid]
+        # Deliver a late desktop notification while disconnect cleanup is waiting for the lock.
+        async with linked.lock:
+            await ws.close()
+            await linked.call("thread/name/set", threadId=tid, name="Late notification")
+            await linked.call("thread/loaded/list")
     await session
     assert bridge.codex.desktop is None
+    assert not bridge.db.full_access(tid)
+    assert (await request("withdraw", key=disconnect))["type"] == "withdrawn"
     row = bridge.db.catalog({})[tid]
     assert row["turn"] == back["turn"]["id"] and not row["mobileStarted"]
 
@@ -139,11 +208,16 @@ async def check(home):
 
     async def check_turn(server, text):
         async with asyncio.timeout(18):
-            while not any(t["user"] == [text] for t in bridge.db.page(tid)["turns"]):
+            # SQLite can show the new message before the server delivers turn/started.
+            while True:
+                latest = bridge.db.page(tid)["turns"][-1]
+                if latest["user"] == [text] and server.running.get(tid) == latest["id"]:
+                    break
                 await asyncio.sleep(.05)
-            turn = bridge.db.latest(tid)["turn_id"]
-            assert server.running.get(tid) == turn
+            turn = latest["id"]
+            assert bridge.db.latest(tid)["turn_id"] == turn
             assert not bridge.db.queued(tid)
+            await verify_turn(bridge.db, tid, turn)
             await server.call("turn/interrupt", threadId=tid, turnId=turn)
             while tid in server.running:
                 await asyncio.sleep(.05)
@@ -184,7 +258,13 @@ async def check(home):
         selected=dict(model=alternative["id"],effort="high")
         assert (await request("send","invalid",selection=dict(selected,effort="not-an-effort")))["type"]=="error"
         assert (await request("send","change model",selection=selected))["code"]=="settingsBusy"
+        blocked = await request("send", "restricted desktop")
+        assert blocked["type"] == "error" and "完全访问" in blocked["message"], blocked
         assert not bridge.db.queued(tid)
+        await owner.call("thread/settings/update", threadId=tid, **FULL)
+        async with asyncio.timeout(5):
+            while not bridge.db.full_access(tid):
+                await asyncio.sleep(.02)
         start = asyncio.get_running_loop().time()
         msg = await request("send", "after desktop answer")
         assert msg["id"] == tid and msg["queuedId"], msg
@@ -201,6 +281,7 @@ async def check(home):
         assert (await request("send", "during desktop turn"))["queuedId"]
         await check_turn(owner, "during desktop turn")
         assert not any("withdraw me" in t["user"] for t in bridge.db.page(tid)["turns"])
+        await owner.call("thread/settings/update", threadId=tid, **RESTRICTED)
         await owner.call("thread/unsubscribe", threadId=tid)
         await wait_unloaded(owner, tid)
         if alternative["auto"]:
@@ -213,6 +294,8 @@ async def check(home):
             while tid not in bridge.codex.running:
                 await asyncio.sleep(.02)
         turn = bridge.codex.running[tid]
+        await verify_turn(bridge.db, tid, turn)
+        await verify_restored(bridge.codex, tid)
         active=(await bridge.codex.call("thread/read",threadId=tid))["thread"]
         assert active["model"]==selected["model"] and active["reasoningEffort"]=="high"
         print("Verified turn model / effort:",active["model"],selected["effort"],"->",active["reasoningEffort"])
@@ -234,6 +317,7 @@ async def check(home):
         assert (await owner.call("thread/queue/delete", threadId=tid, queuedSubmissionId=external))["deleted"]
         await wait_unloaded(bridge.codex, tid)
         assert bridge.db.latest(tid)["status"] == "completed"
+        assert not bridge.db.full_access(tid)
         assert (await request("send", "stop with queue"))["type"] == "sent"
         while tid not in bridge.codex.running:
             await asyncio.sleep(.02)
@@ -241,17 +325,34 @@ async def check(home):
         turn = bridge.codex.running[tid]
         await bridge.codex.call("turn/interrupt",threadId=tid,turnId=turn)
         await wait_unloaded(bridge.codex, tid)
+        assert not bridge.db.full_access(tid)
+        extra = (await request("send", "still paused"))["queuedId"]
+        assert [q["id"] for q in bridge.db.queued(tid)] == [paused, extra]
+        assert not bridge.db.full_access(tid)
+        assert (await request("withdraw", key=extra))["type"] == "withdrawn"
         assert (await request("startQueued", key=paused, turn="stale"))["type"] == "error"
         assert (await request("startQueued", key=paused, turn=turn))["type"] == "steered"
         await check_turn(bridge.codex, "paused item")
         await wait_unloaded(bridge.codex, tid)
+        assert not bridge.db.full_access(tid)
         await bridge.codex.call("thread/resume", threadId=tid, excludeTurns=True)
         await shell(bridge.codex, "Start-Sleep -Milliseconds 900")
         assert (await request("send", "during mobile turn"))["queuedId"]
         await check_turn(bridge.codex, "during mobile turn")
         await wait_unloaded(bridge.codex, tid)
+        assert not bridge.db.full_access(tid)
         await linked_turn(bridge, tid, request)
         await owner.call("thread/resume", threadId=tid, excludeTurns=True)
+        project = bridge.db.catalog({})[tid]["project"]
+        new_id, key = await bridge.codex.send(bridge.db, "", project, "new mobile chat")
+        assert new_id != tid and key is None
+        async with asyncio.timeout(6):
+            while new_id not in bridge.codex.first_input:
+                await asyncio.sleep(.03)
+        new_turn = bridge.codex.running[new_id]
+        await verify_turn(bridge.db, new_id, new_turn)
+        await bridge.codex.call("turn/interrupt", threadId=new_id, turnId=new_turn)
+        print("OK: mobile full access and restored desktop policy, including paused and automatic queue starts")
         print("OK: shared queue, direct/queued steer, stale actions, desktop withdrawal, paused queue, same-thread handoff")
     finally:
         phone.close()

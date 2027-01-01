@@ -6,6 +6,7 @@ import hashlib
 import os
 import queue
 import socket
+import sqlite3
 import ssl
 import sys
 import tempfile
@@ -14,12 +15,12 @@ sys.path.insert(0, str(Path(__file__).parent / "host"))
 import desktop
 import relay
 from desktop import Bridge, identity
-from history import document_links, read_document
+from history import History, changed_files, delegation, document_links, file_order, net_changes, read_document, timeline
 from server import line, tail_delta, HEARTBEAT
 import server
 from unittest.mock import patch
 import updates
-from media import prepare
+from media import inspected_image, prepare
 from PIL import Image
 
 
@@ -40,6 +41,185 @@ def documents(tmp):
         raise AssertionError(bad)
 
 
+def conversation():
+    db = History.__new__(History)
+    db.history = db.state = sqlite3.connect(":memory:")
+    db.history.row_factory = sqlite3.Row
+    db.history.executescript("""
+        CREATE TABLE threads(id,rollout_path);
+        CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,status,duration_ms,started_at,
+                                  final_agent_item_id,error_json,rollout_byte_offset,completed_at);
+        INSERT INTO thread_turns VALUES('chat','turn',1,'completed',1000,1,'last',NULL,NULL,2);
+        CREATE TABLE thread_items(thread_id,turn_id,rollout_ordinal,item_type,item_id,item_json);
+    """)
+    child = "01234567-89ab-cdef-0123-456789abcdef"
+    db.visible = {child}
+    answer = '结论。\ue200cite\ue202turn1search2\ue201\n\n| 操作 | [键盘](keys.png) |\n\n::created-thread{threadId="'+child+'"}'
+    note = dict(type="functionCallOutput", namespace="codex_app", name="send_message_to_thread",
+                kind="delegation", isSteer=True, output="<codex_delegation><source_thread_id>"+child+
+                "</source_thread_id><input>已收到 A &amp; B</input></codex_delegation>")
+    edit = dict(type="fileChange", status="completed", changes=[
+        dict(path="src/test.cs",kind=dict(type="update"),diff="@@\n-old\n+new")])
+    items = [
+        dict(type="agentMessage",phase="final_answer",text="进度"),
+        dict(note,isSteer=False), note, edit, edit,
+        dict(type="agentMessage",phase="final_answer",text=answer,id="last"),
+    ]
+    for n,item in enumerate(items,2):
+        db.history.execute("INSERT INTO thread_items VALUES('chat','turn',?,?,?,?)",
+                           (n,item["type"],item.get("id",str(n)),json.dumps(item)))
+    turn = db.page("chat",media=True)["turns"][0]
+    assert turn["answer"] == f"结论。\n\n| 操作 | [键盘](#image-7-{answer.index('[键盘]')}) |"
+    assert turn["steps"][:2] == [dict(text="进度"),dict(source=child,message="已收到 A & B")]
+    assert turn["files"] == [dict(name="test.cs",folder="src",kind="update",added=2,removed=2)]
+    assert turn["threads"] == [dict(id=child,preview="")]
+    for seq,text in [(1,"**初版**"), (3,"另一项任务")]:
+        db.history.execute("INSERT INTO thread_turns VALUES(?,?,?,'completed',1000,?,'reply',NULL,NULL,?)",
+                           (child,str(seq),seq,seq,seq))
+        db.history.execute("INSERT INTO thread_items VALUES(?,?,?,'agentMessage','reply',?)",
+                           (child,str(seq),seq,json.dumps(dict(text=text))))
+    assert db.related(child,2)["preview"] == "初版"
+    quoted = dict(note, output=note["output"].replace("已收到 A &amp; B", "看 $env:SourcePath/abc"))
+    message = delegation(quoted)
+    assert message["message"] == "看 $env:SourcePath/abc"
+    assert message["segments"] == [dict(text="看 "), dict(mention="Env: Sourcepath"), dict(text="/abc")]
+    mixed = delegation(dict(note, output=note["output"].replace("已收到 A &amp; B", "看 `$env:Path` 和 $env:Path")))
+    assert mixed["segments"] == [dict(text="看 "), dict(code="$env:Path"), dict(text=" 和 "), dict(mention="Env: Path")]
+    db.history.execute("INSERT INTO thread_items VALUES('chat','turn',8,'reasoning','8',?)",
+                       (json.dumps(dict(summary=["**Rendering table**"])),))
+    assert db.headline("chat", "turn", 7) == "Rendering table"
+    assert db.headline("chat", "turn", 8) is None
+    db.history.execute("INSERT INTO thread_items VALUES('chat','turn',9,'reasoning','9',?)",
+                       (json.dumps(dict(summary=["**Title**\nExtra text"])),))
+    assert db.headline("chat", "turn", 7) is None
+    db.history.executescript("""
+        ALTER TABLE thread_items ADD COLUMN created_at_ms INTEGER;
+        UPDATE thread_items SET created_at_ms = 100*rollout_ordinal;
+        UPDATE thread_turns SET status = 'inProgress';
+    """)
+    commands = {"first":("turn",230), "second":("turn",260), "other":("old",250)}
+    live = db.page("chat",media=True,commands=commands)["turns"][0]["steps"]
+    assert live[2]["summary"] == "正在执行 2 条命令" and live[3]["source"] == child
+    db.history.execute("INSERT INTO thread_items VALUES('chat','turn',10,'commandExecution','first',?,230)",
+                       (json.dumps(dict(type="commandExecution",exitCode=0)),))
+    live = db.page("chat",media=True,commands=commands)["turns"][0]["steps"]
+    assert live[2]["summary"] == "正在执行 2 条命令" and live[1]["info"] == "退出码 0"
+    assert sum(bool(s.get("running")) for s in live) == 1
+    db.history.execute("INSERT INTO thread_items VALUES('chat','turn',11,'contextCompaction','compact',?,270)",
+                       (json.dumps(dict(type="contextCompaction")),))
+    live = db.page("chat",media=True,commands=commands)["turns"][0]["steps"]
+    assert live[1]["label"] == "上下文已自动压缩" and live[3]["summary"] == "正在执行 2 条命令"
+    read = dict(type="commandExecution", commandActions=[dict(type="read", path="private/test.txt", name="test.txt")])
+    db.history.execute("INSERT INTO thread_items VALUES('chat','turn',12,'commandExecution','reader',?,235)",
+                       (json.dumps(read),))
+    live = db.page("chat",media=True)["turns"][0]["steps"]
+    assert live[2]["summary"] == "已读取一个文件已运行一条命令"
+    assert live[2]["info"] == "test.txt" and "reads" not in live[2]
+    failure = dict(type="commandExecution", status="failed", exitCode=1, durationMs=59000)
+    db.history.execute("INSERT INTO thread_items VALUES('chat','turn',13,'commandExecution','failed',?,1400)",
+                       (json.dumps(failure),))
+    last = db.page("chat",media=True)["turns"][0]["steps"][-1]
+    assert last["summary"] == "命令执行未成功" and last["info"] == "退出码 1"
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work)/"events.jsonl"
+        db.sessions = {}
+        db.state.execute("INSERT INTO threads VALUES('chat',?)", (str(path),))
+        db.history.execute("UPDATE thread_turns SET rollout_byte_offset=0 WHERE thread_id='chat'")
+
+        def status(role, value):
+            content = [dict(type="input_text", text=f"<command_sessions>{value}</command_sessions>")]
+            return line(dict(type="response_item", timestamp="1970-01-01T00:00:00.260Z",
+                             payload=dict(type="message", role=role, content=content)))
+
+        stopped = status("developer", "none")
+        path.write_bytes(status("developer", "running 42 | exited; poll to collect 29")
+                         + status("user", "running 42 43") + stopped[:-1])
+        live = db.page("chat",media=True)["turns"][0]["steps"]
+        assert live[1]["label"] == "上下文已自动压缩" and live[4]["summary"] == "正在执行 2 条命令"
+        assert sum(bool(s.get("running")) for s in live) == 1
+        assert not any("command_sessions" in str(s) or "42" in str(s) for s in live)
+        assert not any(s.get("running") for s in db.page("chat",media=True,commands={})["turns"][0]["steps"])
+        complete = dict(type="commandExecution", processId="42", durationMs=80, exitCode=0)
+        db.history.execute("INSERT INTO thread_items VALUES('chat','turn',14,'commandExecution','done',?,250)",
+                           (json.dumps(complete),))
+        assert not any(s.get("running") for s in db.page("chat",media=True)["turns"][0]["steps"])
+        with path.open("ab") as log:
+            log.write(b"\n")
+        db.page("chat",media=True)
+        sessions = db.sessions["chat"]
+        assert not sessions.active
+        started = dict(type="custom_tool_call_output", output="Script running with cell ID c:9\n")
+        waited = dict(type="function_call", name="wait", arguments=json.dumps(dict(cell_id="c:9")))
+        with path.open("ab") as log:
+            log.write(line(dict(type="response_item", timestamp="1970-01-01T00:00:00.225Z", payload=started)))
+        assert not sessions.read(path)
+        with path.open("ab") as log:
+            log.write(line(dict(type="response_item", timestamp="1970-01-01T00:00:00.255Z", payload=waited)))
+            log.write(status("developer", "running 17 (in use)"))
+        assert sessions.read(path) == {"17": 225}
+        assert not sessions.cells
+    db.history.close()
+
+
+def progress(tmp):
+    pending = timeline([(10, 10, dict(label="正在运行命令", cmd=1, running=True))])
+    assert pending[0]["summary"] == "正在执行 1 条命令"
+    mixed = timeline([(10, 10, dict(label="已运行命令", cmd=1)), (20, 20, dict(label="已读取聊天"))])
+    assert mixed[-1]["summary"] == "已运行一条命令 已读取聊天"
+    events = [
+        (20, 20, dict(text="进度", at=20)),
+        (10, 30, dict(label="已运行命令", cmd=1)),
+        (35, 35, dict(label="上下文已自动压缩")),
+        (36, 36, dict(label="已运行命令", cmd=1)),
+        (37, 37, dict(message="补充")),
+        (38, 38, dict(label="编辑", paths=["folder/file"])),
+        (39, 39, dict(label="编辑", paths=["folder/file"])),
+        (40, 40, dict(label="已运行命令", cmd=1)),
+        (41, 41, dict(label="搜索网页")),
+        (42, 42, dict(view="#image-2-v")),
+        (43, 43, dict(view="#image-3-v")),
+    ]
+    steps = timeline(events)
+    assert steps[0]["text"] == "进度" and steps[1]["summary"] == "已运行命令"
+    assert steps[2]["message"] == "补充" and steps[3]["label"] == "上下文已自动压缩"
+    assert steps[-2]["summary"] == "已编辑一个文件已运行 2 条命令已搜索网页"
+    assert steps[-1]["gallery"] == ["#image-2-v", "#image-3-v"]
+    assert all("paths" not in step for step in steps)
+
+    log = tmp/"layout.jsonl"
+    data = [dict(type="input_image", image_url="data:image/png;base64,"+base64.b64encode(x).decode())
+            for x in (b"one", b"two")]
+    records = [
+        dict(type="custom_tool_call", name="exec", call_id="tool"),
+        dict(type="item_completed", turn_id="turn", item=dict(type="ImageView", id="first")),
+        dict(type="item_completed", turn_id="turn", item=dict(type="ImageView", id="second")),
+        dict(type="custom_tool_call_output", call_id="tool", output=data),
+        dict(type="item_completed", turn_id="turn",
+             item=dict(type="FileChange", id="patch", changes={"b/file":{}, "a/file":{}})),
+    ]
+    log.write_bytes(b"".join(line(dict(payload=r)) for r in records))
+    views = ((2, "first"), (3, "second"))
+    assert inspected_image(log, 1, 0, "turn", views, 3).read() == b"two"
+    for turn, selection in (("other", views), ("turn", views[:1])):
+        try:
+            inspected_image(log, 1, 0, turn, selection, 2)
+        except ValueError:
+            continue
+        raise AssertionError("unmatched image batch")
+    order = file_order(log, 0, "turn", 1, ((5, "patch"),))
+    changes = [dict(path=folder+"/file", kind=dict(type="add"), diff="x") for folder in ("a","b")]
+    assert [f["folder"] for f in changed_files([(5, "patch", changes)], order)] == ["b","a"]
+    modified = dict(path="a/file", kind=dict(type="update"), diff="@@ -1 +1 @@\n-x\n+y")
+    patches = [(5, "patch", changes), (6, "update", [modified])]
+    files = changed_files(patches, order)
+    assert files[1]["kind"] == "add" and files[1]["added"] == 2 and files[1]["removed"] == 1
+    assert net_changes(patches, files) == dict(added=2, removed=0)
+    # An outside edit changed one file's context. Only the other file can still be merged.
+    conflict = dict(modified, diff="@@ -1 +1,2 @@\n outside edit\n+z")
+    patches.append((7, "later", [conflict, dict(modified, path="b/file")]))
+    assert net_changes(patches, changed_files(patches, order)) == dict(added=4, removed=1)
+
+
 def attachments(tmp):
     photo = tmp / "示例 (1).png"
     photo.write_bytes((Path(__file__).parent/"docs/list.png").read_bytes())
@@ -49,6 +229,11 @@ def attachments(tmp):
     assert "#image-42-2" in result and f"#video-42-{text.index('[录像]')}" in result
     assert f"#doc-42-{text.index('[清单]')}" in result and "https://example.org/b.png" in result
     assert "#image" not in document_links(text, 42)
+    assert document_links("见[图](a.png)中。", 5, True) == "见[图](#image-5-1)中。"
+    assert document_links("见[图](a.png)中。", 5, True, inline_media=False) == "见\n\n![图](#image-5-1)\n\n中。"
+    assert document_links("[图](a.png)所示", 5, True) == "[图](#image-5-0)所示"
+    assert document_links("[图](a.png)", 5, True).strip() == "![图](#image-5-0)"
+    assert "\n\n![预览](#image-42-2)\n\n" in result
     stream, size, ext = prepare(tmp, "chat", tmp, "#image-42-2", item, True)
     with stream, Image.open(stream) as thumb:
         assert max(thumb.size) <= 720 and size > 0 and thumb.format.lower() == ext
@@ -115,7 +300,10 @@ async def handover(tmp, bridge, tls, client, port, old):
     previous, desktop.PORT = desktop.PORT, port
     try:
         launch = asyncio.create_task(win.bind("127.0.0.1", True))
-        assert "就绪" in await asyncio.to_thread(win.messages.get, True, 3)
+        status = await asyncio.to_thread(win.messages.get, True, 3)
+        if status == ("bind_failed",):
+            raise AssertionError(await asyncio.to_thread(win.messages.get, True, 3))
+        assert "就绪" in status, status
         r,w = await asyncio.open_connection("127.0.0.1",port+1,ssl=client,server_hostname="Codex Remote",limit=8*1024*1024)
         w.write(line(dict(token=bridge.token)))
         assert json.loads(await r.readline())["type"] == "list"
@@ -161,8 +349,19 @@ async def questions(port, client, bridge):
     try:
         w.write(line(dict(token=bridge.token, compact=True, questions=True)))
         assert (await read("ready"))["questions"]
+        reply = dict(type="agentMessage",id="reply",text="开始")
+        events.feed_data(line(dict(method="item/started",params=dict(threadId=tid,turnId="turn",item=reply))))
+        for key in ("left", "right"):
+            item = dict(type="commandExecution",id=key)
+            started = dict(threadId=tid,turnId="turn",item=item,startedAtMs=42)
+            events.feed_data(line(dict(method="item/started",params=started)))
+        events.feed_data(line(dict(method="item/completed",params=dict(threadId=tid,turnId="turn",item=item))))
+        delta = dict(threadId=tid,turnId="turn",itemId="reply",delta="更新")
+        events.feed_data(line(dict(method="item/agentMessage/delta",params=delta)))
         ask("req1", False)
         notice = await read("questionNotice")
+        assert cli.commands[tid] == {"left": ("turn",42)}
+        assert cli.preview[tid] == {"text":"开始更新"}
         assert "questions" not in notice and notice["id"]==tid
         w.write(line(dict(op="open", id=tid, sync=True)))
         prompt = (await read("questions"))["prompt"]
@@ -193,6 +392,7 @@ async def questions(port, client, bridge):
         await w.wait_closed()
         events.feed_eof()
         await listener
+        assert not cli.commands
 
 
 async def compact_sync(port, client, bridge):
@@ -225,9 +425,15 @@ async def compact_sync(port, client, bridge):
             bridge.chats = {**bridge.chats, tid:dict(row, **fields)}
         change(status="inProgress")
         bridge.codex.preview[tid] = {"text":"开头"*1000}
-        w.write(line(dict(op="open", id=tid)))
+        expected = bridge.db.page(tid)
+        w.write(line(dict(op="open", id=tid, recent=True)))
         await read("list")
         page = await read("page")
+        assert page["turns"] == expected["turns"][-1:]
+        if len(expected["turns"]) > 1:
+            older = await read("older")
+            assert older["backfill"] and older["turns"] == expected["turns"][:-1]
+            assert older["more"] == expected["more"]
         await read("usage")
         bridge.codex.preview[tid]["text"] += "新片段🧩"
         w.write(line(dict(op="follow", id=tid, enabled=True)))
@@ -276,6 +482,26 @@ async def compact_sync(port, client, bridge):
             change(unread=unread, desktopRead=not unread)
             w.write(line(dict(op="follow", id=tid, enabled=False)))
             assert (await read("rows"))["rows"] == [bridge.chats[tid]]
+        # A previous chat's model lookup must neither block the next page nor leak a stale error.
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def picker(db, chat):
+            if not chat:
+                started.set()
+                await release.wait()
+                raise ValueError("old menu")
+            return dict(type="models", id=chat, predictionMode="desktop", choices=[])
+
+        with patch.object(bridge.codex, "picker", picker):
+            w.write(line(dict(op="open", id="")))
+            w.write(line(dict(op="models", id="")))
+            await asyncio.wait_for(started.wait(), 3)
+            w.write(line(dict(op="open", id=tid)))
+            w.write(line(dict(op="models", id=tid)))
+            assert (await read("page"))["id"] == tid
+            await read("usage")
+            release.set()
+            assert (await read("models"))["id"] == tid
         print("Compact TLS: %d-byte delta, %d-byte completion, suspended list, approval, resume and idle ping"
               % (len(line(delta)), len(line(event))))
     finally:
@@ -454,6 +680,8 @@ async def check(tmp):
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:
+        conversation()
+        progress(Path(d))
         documents(Path(d))
         attachments(Path(d))
         asyncio.run(asyncio.wait_for(check(Path(d)),30))

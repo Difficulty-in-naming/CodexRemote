@@ -10,14 +10,14 @@ struct Conversation: View {
     @Binding var terminal: Bool
     @State private var playing = false
     @State private var editingNote: PlayNote?
-    @State private var atEnd = true
-    @State private var scrollID: String?
+    @State private var position = ScrollPosition(edge:.bottom)
+    @State private var firstSequence: Int?
     @FocusState private var editing: Bool
     @FocusState private var answering: Int?
     @State private var visible = false
     @State private var panel: Panel?
     private enum Panel: Identifiable {
-        case model, depth, actions, web(URL), file(String)
+        case model, depth, actions, web(URL), file(String), media(String)
         var id: String {
             switch self {
             case .model: return "model"
@@ -25,6 +25,7 @@ struct Conversation: View {
             case .actions: return "actions"
             case .web(let url): return url.absoluteString
             case .file(let key): return key
+                case .media(let key): return key
             }
         }
     }
@@ -34,16 +35,24 @@ struct Conversation: View {
             VStack(spacing:0) {
                 header
                 transcript
-                    .overlay(alignment:.bottomTrailing) {
+                    .overlay {
+                        if remote.loading && remote.connected {
+                            ProgressView("正在加载聊天…").foregroundStyle(Color.muted)
+                        }
+                    }
+                    .overlay(alignment:.bottom) {
                         if !remote.following {
                             Button(action:jump) {
                                 Image(systemName:"arrow.down").font(.system(size:20,weight:.semibold))
                                     .foregroundStyle(Color.ink).frame(width:38,height:38)
                                     .background(Color(rgb:0x292929),in:Circle())
                                     .overlay(Circle().stroke(Color(rgb:0x444444)))
-                            }.accessibilityLabel("回到最新消息").padding(.trailing,16).padding(.bottom,4)
+                            }.accessibilityLabel("回到最新消息").padding(.bottom,4)
                         }
                     }
+                if let turn = remote.turns.last, turn.running, turn.integer("start") > 0 {
+                    TaskProgress(turn:turn)
+                }
                 if let prompt = remote.prompt, !prompt.objects("questions").isEmpty {
                     QuestionCard(prompt:prompt,focused:$answering,maxHeight:geometry.size.height)
                         .id(prompt.string("key")).padding(.horizontal,15).padding(.top,4)
@@ -58,7 +67,7 @@ struct Conversation: View {
             }
             .frame(maxWidth:760).frame(maxWidth:.infinity,maxHeight:.infinity)
         }
-        .background(Color.chatBackground.ignoresSafeArea())
+        .background(Color(rgb:0x16181b).ignoresSafeArea())
         .toolbar(.hidden,for:.navigationBar)
         .simultaneousGesture(DragGesture(minimumDistance:24).onEnded { gesture in
             if gesture.startLocation.x < 22 && gesture.translation.width > 70 &&
@@ -87,12 +96,13 @@ struct Conversation: View {
             case .depth: depthPicker
             case .web(let url): Browser(url:url).ignoresSafeArea()
             case .file(let key): FileDownload(key:key)
+                case .media(let key): MediaViewer(key:key)
             }
         }
         .confirmationDialog("消息未发送",isPresented:Binding(get:{ !remote.conflict.isEmpty },set:{ if !$0 { remote.conflict = "" } })) {
             if remote.conflict == "settingsBusy" {
-                Button("沿用原设置排队") { remote.submit(inherit:true) }
-            } else { Button("重试原聊天") { remote.submit() } }
+                Button("沿用原设置排队") { submit(inherit:true) }
+            } else { Button("重试原聊天") { submit() } }
         }
     }
 
@@ -122,13 +132,18 @@ struct Conversation: View {
 
     private func jump() {
         remote.follow(true)
-        scrollID = "bottom"
+        position.scrollTo(edge:.bottom)
     }
 
     private func openLink(_ url: URL) -> OpenURLAction.Result {
         let key = url.absoluteString
         if key.range(of:#"^#file-[0-9]{1,18}-[0-9]{1,9}$"#,options:.regularExpression) != nil {
             if remote.connected { panel = .file(key) } else { remote.error = "请先连接电脑" }
+        } else if key.range(of:#"^#(?:image|video)-[0-9]{1,18}-[0-9]{1,9}$"#,options:.regularExpression) != nil {
+            if remote.connected { panel = .media(key) } else { remote.error = "请先连接电脑" }
+        } else if ["exe","json"].contains(url.pathExtension.lowercased()),
+                  url.scheme?.count == 1 || (url.scheme == nil && url.host == nil && url.path.hasPrefix("/")) {
+            remote.error = url.pathExtension.lowercased() == "json" ? "请在电脑端打开此文件" : "请在电脑端打开此程序"
         } else if key.hasPrefix("#doc-") {
             if remote.connected { remote.preview(key) } else { remote.error = "请先连接电脑" }
         } else if let scheme = url.scheme?.lowercased(), ["http","https"].contains(scheme),
@@ -155,16 +170,41 @@ struct Conversation: View {
         return result
     }
 
+    private func timestamp(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let day = calendar.isDateInToday(date) ? "今天" : calendar.isDateInYesterday(date) ? "昨天" :
+            date.formatted(.dateTime.month().day())
+        return day + " " + chatTime(date)
+    }
+
     private var transcript: some View {
         ScrollView {
-            LazyVStack(alignment:.leading,spacing:18) {
+            // Measure the actual turns before anchoring: one turn can span dozens of screens.
+            VStack(alignment:.leading,spacing:18) {
                 if remote.more {
                     Button("查看更早的消息") {
                         if let first = remote.turns.first { remote.send("more",["before":first.integer("seq")]) }
                     }.font(.callout).frame(maxWidth:.infinity)
                 }
-                ForEach(visibleTurns,id:\.rowID) { turn in
+                let turns = visibleTurns
+                ForEach(Array(turns.enumerated()),id:\.element.rowID) { index,turn in
                     let tail = turn.rowID == remote.turns.last?.rowID
+                    let previous = index > 0 ? turns[index-1] : nil
+                    let previousTime = previous?["answered"] as? Int ?? previous?.integer("start") ?? 0
+                    if turn.integer("start") > 0 && (previous == nil || turn.integer("start") - previousTime >= 3600) {
+                        let date = Date(timeIntervalSince1970:TimeInterval(turn.integer("start")))
+                        Text(timestamp(date))
+                            .font(.footnote).foregroundStyle(Color.muted).frame(maxWidth:.infinity)
+                    }
+                    if let previous, let from = previous["effort"] as? String, let to = turn["effort"] as? String, from != to {
+                        HStack(spacing:12) {
+                            Color.rule.frame(height:1)
+                            Image(systemName:"brain")
+                            Text("推理强度已从 \(depthName(from)) 调整为 \(to == "persistent" ? "Persistent" : depthName(to))")
+                                .layoutPriority(1)
+                            Color.rule.frame(height:1)
+                        }.font(.footnote).foregroundStyle(Color.muted).padding(.vertical,12)
+                    }
                     TurnView(turn:turn,live:tail ? remote.live : nil,tail:tail)
                 }
                 if let request = remote.approval {
@@ -189,27 +229,44 @@ struct Conversation: View {
                         }
                     }
                 }
-                Color.clear.frame(height:2).id("bottom")
-            }.scrollTargetLayout().padding()
+                ForEach(remote.deliveries) { item in
+                    Bubble(text:item.text).overlay(alignment:.bottomTrailing) {
+                        Text(item.confirmed ? "已发送" : "发送中…")
+                            .font(.system(size:max(12,size-1))).foregroundStyle(Color.muted)
+                            .padding(.trailing,4).padding(.bottom,4)
+                    }
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,12).padding(.vertical,16)
         }
         .font(.system(size:size))
+        .foregroundStyle(Color(rgb:0xdfdfdf))
         .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(.bottom,for:.initialOffset)
-        .scrollPosition(id:$scrollID,anchor:.bottom)
-        .onChange(of:remote.current) { _,_ in scrollID = "bottom" }
-        .onScrollGeometryChange(for:Bool.self) { geometry in
-            geometry.contentSize.height - geometry.visibleRect.maxY < 110
-        } action: { _,near in
-            atEnd = near
-            if near && visible { remote.follow(true) }
+        .defaultScrollAnchor(remote.following ? .bottom : nil,for:.sizeChanges)
+        .scrollPosition($position)
+        .onChange(of:remote.current,initial:true) { _,_ in
+            firstSequence = nil
+            if remote.following { position.scrollTo(edge:.bottom) }
         }
-        .onScrollPhaseChange { _,phase in
-            if phase == .idle && visible { remote.follow(atEnd) }
+        .onScrollPhaseChange { old,phase,context in
+            guard visible else { return }
             if phase == .interacting { remote.follow(false) }
+            if phase == .idle && (old == .interacting || old == .decelerating) {
+                let geometry = context.geometry
+                remote.follow(geometry.contentSize.height - geometry.visibleRect.maxY < 110)
+            }
         }
-        .onScrollGeometryChange(for:CGFloat.self) { $0.contentSize.height } action: { _,_ in
-            if remote.following { scrollID = "bottom" }
+        .onScrollGeometryChange(for:ScrollGeometry.self) { $0 } action: { old,now in
+            guard old.contentSize != now.contentSize || old.containerSize != now.containerSize else { return }
+            let first = remote.turns.first?.integer("seq")
+            if remote.following {
+                position.scrollTo(edge:.bottom)
+            } else if let first, let firstSequence, first < firstSequence {
+                position.scrollTo(y:old.contentOffset.y + now.contentSize.height - old.contentSize.height)
+            }
+            firstSequence = first
         }
+        .id(remote.current)
         .environment(\.openURL,OpenURLAction { url in openLink(url) })
     }
 
@@ -218,7 +275,9 @@ struct Conversation: View {
     }
 
     @ViewBuilder private var queue: some View {
-        let items = remote.queued.dropFirst(remote.outgoing.isEmpty ? 0 : 1)
+        let items = remote.queued.dropFirst(remote.outgoing.isEmpty ? 0 : 1).filter {
+            !remote.sendingQueued || remote.queueKey != $0.rowID
+        }
         if !items.isEmpty {
             ScrollView {
                 VStack(spacing:0) {
@@ -231,7 +290,11 @@ struct Conversation: View {
                                 Spacer()
                                 if (remote.chat.running || remote.pausedQueue) && remote.queueActions {
                                     if remote.canSteer || remote.pausedQueue {
-                                        Button("立即发送") { remote.queueAction(item.rowID,now:true) }
+                                        Button("立即发送") {
+                                            remote.queueAction(item.rowID,now:true)
+                                            editing = false
+                                            jump()
+                                        }
                                     } else {
                                         Button("如何立即发送") {
                                             remote.error = "这轮任务没有联动，消息会在本轮结束后发送。下次请从手机发起任务，或在电脑端连接程序中点「联动打开 Codex」再开始任务。"
@@ -250,8 +313,11 @@ struct Conversation: View {
         }
     }
 
-    private func submit() {
-        remote.submit()
+    private func submit(_ op: String = "send", inherit: Bool = false) {
+        guard !remote.waiting else { return }
+        remote.submit(op,inherit:inherit)
+        guard remote.waiting else { return }
+        editing = false
         jump()
     }
 
@@ -268,10 +334,7 @@ struct Conversation: View {
                 pickerButton(depthName(remote.effort),depth:true).layoutPriority(1)
                 Spacer(minLength:0)
                 if queueing && remote.directSteer && remote.canSteer {
-                    Button("立即发送") {
-                        remote.submit("steer", inherit:true)
-                        jump()
-                    }
+                    Button("立即发送") { submit("steer",inherit:true) }
                     .font(.system(size:13,weight:.medium)).frame(minHeight:44).fixedSize()
                     .disabled(!enabled || !remote.queueKey.isEmpty)
                 }
@@ -572,53 +635,157 @@ private struct QuestionCard: View {
     }
 }
 
+private func chatTime(_ date: Date, weekday: Bool = false) -> String {
+    let calendar = Calendar.current
+    let prefix = weekday && !calendar.isDateInToday(date) ?
+        "星期" + String(Array("日一二三四五六")[calendar.component(.weekday,from:date)-1]) : ""
+    return prefix + String(format:"%d:%02d",calendar.component(.hour,from:date),calendar.component(.minute,from:date))
+}
+
 private struct Bubble: View {
     let text: String
+    var collapsible = false
+    var segments: [Packet] = []
+    @State private var expanded = false
+    @State private var truncated = false
     @Environment(\.chatSize) private var size
+    private var message: Text {
+        if segments.isEmpty { return Text(verbatim:text) }
+        var result = Text("")
+        for part in segments {
+            if let code = part["code"] as? String {
+                var value = AttributedString(code)
+                value.font = Font.system(size:max(12,size*0.93),design:.monospaced)
+                value.backgroundColor = Color(rgb:0x363739)
+                result = result + Text(value)
+            } else if let mention = part["mention"] as? String {
+                let label = Text(Image(systemName:"shippingbox")) + Text(verbatim:" "+mention)
+                result = result + label.foregroundColor(Color(rgb:0x36acff))
+            } else {
+                result = result + Text(verbatim:part.string("text"))
+            }
+        }
+        return result
+    }
+
     var body: some View {
-        Text(verbatim:text).textSelection(.enabled).lineSpacing(size*0.27)
-            .padding(.horizontal,14).padding(.vertical,10)
-            .background(Color(rgb:0x262626),in:RoundedRectangle(cornerRadius:17))
-            .overlay(RoundedRectangle(cornerRadius:17).stroke(Color(rgb:0x373737)))
-            .frame(maxWidth:.infinity,alignment:.trailing).padding(.leading,36).padding(.bottom,5)
+        VStack(alignment:.leading,spacing:10) {
+            let content = message.lineSpacing(size*0.32)
+            if collapsible {
+                content.lineLimit(expanded ? nil : 2)
+                    .background {
+                        GeometryReader { shown in
+                            content.fixedSize(horizontal:false,vertical:true).hidden()
+                                .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { height in
+                                    if !expanded { truncated = height > shown.size.height }
+                                }
+                        }
+                    }
+                if expanded || truncated {
+                    Button { expanded.toggle() } label: {
+                        HStack(spacing:4) {
+                            Text(expanded ? "收起" : "显示更多")
+                            Image(systemName:expanded ? "chevron.up" : "chevron.down").font(.caption)
+                        }
+                    }.buttonStyle(.plain)
+                }
+            } else { content }
+        }.textSelection(.enabled)
+            .padding(.horizontal,16).padding(.vertical,13)
+            .background(Color(rgb:0x202225),in:RoundedRectangle(cornerRadius:20))
+            .frame(maxWidth:515,alignment:.trailing)
+            .frame(maxWidth:.infinity,alignment:.trailing).padding(.leading,36).padding(.bottom,26)
+            .overlay(alignment:.bottomTrailing) {
+                if expanded {
+                    Button { UIPasteboard.general.string = text } label: {
+                        Image(systemName:"doc.on.doc").frame(width:32,height:26)
+                    }.accessibilityLabel("复制消息").tint(Color.muted)
+                }
+            }
+    }
+}
+
+private struct TaskProgress: View {
+    let turn: Packet
+    @Environment(\.chatSize) private var size
+
+    private func label(_ now: Date) -> Text {
+        let seconds = max(0,Int(now.timeIntervalSince1970)-turn.integer("start"))
+        let hours = seconds >= 3600 ? "\(seconds/3600)小时 " : ""
+        let minutes = seconds/60%60 > 0 ? "\(seconds/60%60)分钟 " : ""
+        let mode = turn.string("effort") == "persistent" ? "∞  " : ""
+        var result = Text(mode).foregroundColor(Color(rgb:0xb38cd7))
+        result = result + Text("处理中").foregroundColor(Color(rgb:0xdfdfdf))
+        result = result + Text("  \(hours)\(minutes)\(seconds%60)秒")
+        return result
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from:.now,by:1)) { tick in
+            let elapsed = label(tick.date)
+            if let net = turn["net"] as? Packet {
+                let files = Text("此智能体修改了 \(turn.objects("files").count) 个文件")
+                    + Text(" +\(net.integer("added"))").foregroundColor(Color(rgb:0x8ed6a5))
+                    + Text(" -\(net.integer("removed"))").foregroundColor(Color(rgb:0xff9999))
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:10) {
+                        elapsed
+                        files
+                    }.fixedSize()
+                    VStack(spacing:2) {
+                        elapsed
+                        files
+                    }
+                }
+            } else { elapsed }
+        }
+        .font(.system(size:max(12,size-2))).foregroundStyle(Color.muted)
+        .monospacedDigit().multilineTextAlignment(.center)
+        .padding(.horizontal,12).padding(.vertical,7)
+        .background(Color(rgb:0x282a2d),in:RoundedRectangle(cornerRadius:18))
+        .overlay(RoundedRectangle(cornerRadius:18).stroke(Color.rule))
+        .padding(.horizontal,12).padding(.top,3)
     }
 }
 
 private struct Thinking: View {
+    var label = "正在思考"
     @Environment(\.chatSize) private var size
     var body: some View {
         HStack(spacing:7) {
             BusyRing()
-            Text("正在思考").foregroundStyle(Color.muted).font(.system(size:max(12,size-1)))
+            Text(verbatim:label).foregroundStyle(Color.muted).font(.system(size:size))
         }
     }
 }
 
 private struct Fold<Content: View>: View {
     let title: String
-    var commands = false
-    var busy = false
-    @ViewBuilder let content: () -> Content
-    @State private var expanded = false
+    var symbol = ""
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var toggled = false
     @Environment(\.chatSize) private var size
 
     var body: some View {
+        let gallery = symbol == "photo.stack"
+        let expanded = gallery != toggled
         VStack(alignment:.leading,spacing:6) {
-            Button { withAnimation(.easeInOut(duration:0.14)) { expanded.toggle() } } label: {
-                HStack(spacing:6) {
-                    if busy { BusyRing() }
-                    else if commands { Image(systemName:"terminal") }
-                    Text(title)
-                    Image(systemName:"chevron.right").font(.caption).rotationEffect(.degrees(expanded ? 90 : 0))
+            Button { toggled.toggle() } label: {
+                HStack(spacing:8) {
+                    if !symbol.isEmpty { Image(systemName:symbol) }
+                    Text(verbatim:title).multilineTextAlignment(.leading)
+                    if symbol.isEmpty || expanded || gallery {
+                        Image(systemName:"chevron.right").font(.caption).rotationEffect(.degrees(expanded ? 90 : 0))
+                    }
                 }
-                .font(.system(size:max(12,size-1))).foregroundStyle(Color.muted)
-                .frame(maxWidth:.infinity,minHeight:34,alignment:.leading).contentShape(Rectangle())
+                .font(.system(size:size)).foregroundStyle(Color(rgb:0x97999c))
+                .frame(maxWidth:.infinity,minHeight:28,alignment:.leading).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
-            if expanded {
-                VStack(alignment:.leading,spacing:10) { content() }
-                    .padding(.leading,commands ? 24 : 0)
+            if expanded || symbol.isEmpty {
+                VStack(alignment:.leading,spacing:10) { content(expanded) }
+                    .padding(.leading,symbol.isEmpty ? 0 : 24)
                     .overlay(alignment:.leading) {
-                        if commands { Color(rgb:0x414141).frame(width:1).padding(.leading,8) }
+                        if !symbol.isEmpty { Color.rule.frame(width:1).padding(.leading,8) }
                     }
             }
         }
@@ -629,6 +796,7 @@ struct TurnView: View {
     let turn: Packet
     let live: Packet?
     let tail: Bool
+    @EnvironmentObject private var remote: Remote
     @Environment(\.chatSize) private var size
     private var steps: [Packet] {
         var value = turn.objects("steps")
@@ -637,13 +805,82 @@ struct TurnView: View {
     }
     private var duration: String {
         guard turn.integer("ms") > 0 else { return "执行记录" }
-        let seconds = max(1,Int((Double(turn.integer("ms"))/1000).rounded()))
-        let minutes = seconds >= 60 ? "\(seconds/60) 分钟 " : ""
-        return "用时 "+minutes+"\(seconds%60) 秒"
+        let seconds = max(1,turn.integer("ms")/1000)
+        if seconds >= 3600 { return "用时 \(seconds/3600)小时 \(seconds/60%60)分钟" }
+        let minutes = seconds >= 60 ? "\(seconds/60)分钟 " : ""
+        return "用时 "+minutes+"\(seconds%60)秒"
+    }
+
+    @State private var showActions = false
+
+    private var collapsed: [Packet] {
+        var result: [Packet] = []
+        var intro: Packet?
+        for part in steps {
+            if intro == nil && part["text"] != nil { intro = part }
+            if part["message"] != nil {
+                if let intro { result.append(intro) }
+                result.append(part)
+                intro = nil
+            }
+        }
+        return result
+    }
+
+    @ViewBuilder private var related: some View {
+        let items = turn.objects("threads").filter { thread in remote.rows.contains { $0.rowID == thread.rowID } }
+        if !items.isEmpty {
+            VStack(alignment:.leading,spacing:0) {
+                let height = max(58,size*2.7+20)
+                ScrollView {
+                    VStack(spacing:0) {
+                        ForEach(items,id:\.rowID) { item in
+                            Button { remote.open(item.rowID) } label: {
+                                HStack(spacing:20) {
+                                    Image(systemName:"bubble.left").font(.system(size:18)).foregroundStyle(Color.muted)
+                                    VStack(alignment:.leading,spacing:4) {
+                                        Text(verbatim:remote.rows.first { $0.rowID == item.rowID }?.string("name") ?? "")
+                                            .font(.system(size:max(12,size-1),weight:.bold))
+                                        if !item.string("preview").isEmpty {
+                                            Text(verbatim:item.string("preview"))
+                                                .font(.system(size:max(12,size-1))).foregroundStyle(Color.muted)
+                                        }
+                                    }.lineLimit(1)
+                                }
+                                .padding(.leading,26).padding(.trailing,18)
+                                .frame(maxWidth:.infinity,minHeight:height,alignment:.leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            .overlay(alignment:.bottom) { Divider().padding(.horizontal,12) }
+                        }
+                    }
+                }
+                .frame(height:min(CGFloat(items.count)*height,256))
+                .scrollBounceBehavior(.basedOnSize)
+                Text("\(items.count) 个聊天").font(.footnote).foregroundStyle(Color.muted)
+                    .padding(.horizontal,16).padding(.vertical,14)
+            }
+            .background(Color(rgb:0x202326),in:RoundedRectangle(cornerRadius:15))
+            .clipShape(RoundedRectangle(cornerRadius:15))
+            .overlay(RoundedRectangle(cornerRadius:15).stroke(Color.rule))
+        }
+    }
+
+    private func footer(_ stamp: Int) -> some View {
+        HStack(spacing:0) {
+            Button { UIPasteboard.general.string = turn.string("answer") } label: {
+                Image(systemName:"doc.on.doc").frame(width:36,height:36)
+            }.accessibilityLabel("复制")
+            Button { showActions = true } label: {
+                Image(systemName:"ellipsis").frame(width:36,height:36)
+            }.accessibilityLabel("更多操作")
+            Text(chatTime(Date(timeIntervalSince1970:TimeInterval(stamp)),weekday:true)).font(.caption)
+        }
+        .foregroundStyle(Color.muted).buttonStyle(.plain)
+        .sheet(isPresented:$showActions) { ChatActions(row:remote.chat) }
     }
 
     var body: some View {
-        VStack(alignment:.leading,spacing:12) {
+        VStack(alignment:.leading,spacing:10) {
             ForEach(Array((turn["user"] as? [String] ?? []).enumerated()),id:\.offset) { index,text in
                 if !text.isEmpty { Bubble(text:text) }
                 ForEach(turn.objects("inputs").filter { $0.integer("index") == index },id:\.mediaKey) { photo in
@@ -653,18 +890,40 @@ struct TurnView: View {
             if turn.running {
                 activity(steps,active:tail)
             } else {
-                let messages = steps.filter { $0["message"] != nil }
-                ForEach(Array(messages.enumerated()),id:\.offset) { _,part in followup(part) }
-                if steps.count > messages.count {
-                    Fold(title:duration) { activity(steps.filter { $0["message"] == nil },active:false) }
+                let visible = collapsed
+                if visible.count < steps.count {
+                    Fold(title:duration) { expanded in
+                        activity(expanded ? steps : visible,active:false)
+                    }
+                } else {
+                    activity(visible,active:false)
                 }
             }
             if !turn.string("answer").isEmpty { MarkdownText(source:turn.string("answer")) }
+            related
+            if !turn.running && turn.integer("answered") > 0 {
+                footer(turn.integer("answered"))
+            }
+            let files = turn.objects("files")
+            if !files.isEmpty { FileChanges(files:files) }
         }
     }
 
     @ViewBuilder private func followup(_ item: Packet) -> some View {
-        if !item.string("message").isEmpty { Bubble(text:item.string("message")) }
+        if let source = item["source"] as? String {
+            HStack(spacing:4) {
+                if let row = remote.rows.first(where:{ $0.rowID == source }) {
+                    Image(systemName:"bubble.left")
+                    Text("由 ChatGPT 从")
+                    Button(row.string("name")) { remote.open(source) }.tint(Color(rgb:0x5cb6ff))
+                    Text("发来")
+                } else { Text("由其他聊天发来") }
+            }.font(.system(size:max(12,size-2))).foregroundStyle(Color.muted).frame(maxWidth:.infinity,alignment:.trailing)
+        }
+        if !item.string("message").isEmpty {
+            Bubble(text:item.string("message"),collapsible:item["source"] != nil,
+                   segments:item.objects("segments"))
+        }
         ForEach(item["images"] as? [String] ?? [],id:\.self) { key in MediaTile(key:key,label:"图片附件") }
     }
 
@@ -673,9 +932,11 @@ struct TurnView: View {
         var i = 0
         while i < parts.count {
             let start = i
-            if parts[i]["message"] != nil || parts[i]["text"] != nil { i += 1 }
-            else {
-                while i < parts.count && parts[i]["message"] == nil && parts[i]["text"] == nil { i += 1 }
+            i += 1
+            if parts[start].isAction {
+                while i < parts.count && parts[i-1]["summary"] == nil && parts[i].isAction {
+                    i += 1
+                }
             }
             ranges.append(start..<i)
         }
@@ -685,17 +946,47 @@ struct TurnView: View {
     @ViewBuilder private func activity(_ parts: [Packet],active: Bool) -> some View {
         ForEach(groups(parts),id:\.lowerBound) { range in
             let part = parts[range.lowerBound]
-            if let text = part["text"] as? String { MarkdownText(source:text) }
-            else if part["message"] != nil { followup(part) }
-            else { commandGroup(parts[range],busy:active && range.upperBound == parts.count) }
+            if let text = part["text"] as? String {
+                MarkdownText(source:text,stamp:part.integer("at"))
+            } else if part["message"] != nil {
+                followup(part)
+            } else if let keys = part["gallery"] as? [String] {
+                Fold(title:"已查看 \(keys.count) 张图像",symbol:"photo.stack") { _ in
+                    ScrollView(.horizontal,showsIndicators:false) {
+                        HStack(spacing:4) {
+                            ForEach(keys,id:\.self) { key in
+                                MediaTile(key:key,label:"已检查的图像",compact:true)
+                            }
+                        }
+                    }
+                }
+            } else if !part.isAction {
+                Label(part.string("label"),systemImage:"arrow.down.left.and.arrow.up.right")
+                    .foregroundStyle(Color.muted).frame(minHeight:28)
+            } else {
+                commandGroup(parts[range],busy:active && range.upperBound == parts.count)
+            }
         }
-        if active && (parts.isEmpty || parts.last?["text"] != nil || parts.last?["message"] != nil) { Thinking() }
+        if active && parts.last?.isAction != true {
+            Thinking(label:headline ?? "正在思考")
+        }
+    }
+
+    private var headline: String? {
+        live == nil ? turn["headline"] as? String : nil
     }
 
     private func commandGroup(_ items: ArraySlice<Packet>,busy: Bool) -> some View {
         let count = items.reduce(0) { $0+$1.integer("cmd") }
-        let title = count == 0 ? "执行记录" : (busy ? "正在执行 " : "执行了 ")+"\(count) 条命令"
-        return Fold(title:title,commands:true,busy:busy) {
+        let summary = items.last?["summary"] as? String ?? (count == 0 ? "执行记录" : (busy ? "正在执行 " : "执行了 ")+"\(count) 条命令")
+        let title = busy ? headline ?? summary : summary
+        let action = busy ? items.last?.string("label") ?? title : title
+        let symbol: String
+        if action.hasPrefix("已编辑") || action.hasPrefix("编辑了") { symbol = "pencil" }
+        else if action.hasPrefix("已创建") { symbol = "square.and.pencil" }
+        else if action.contains("聊天") && !action.hasPrefix("已运行") { symbol = "bubble.left" }
+        else { symbol = "terminal" }
+        return Fold(title:title,symbol:symbol) { _ in
             ForEach(items.indices,id:\.self) { i in
                 VStack(alignment:.leading,spacing:3) {
                     Text(items[i].string("label")).font(.system(size:max(12,size-1)))
@@ -709,16 +1000,86 @@ struct TurnView: View {
     }
 }
 
+private struct FileChanges: View {
+    let files: [Packet]
+    @EnvironmentObject private var remote: Remote
+    @State private var open = false
+    @State private var desktop = false
+
+    private func color(_ file: Packet) -> Color {
+        switch file.string("kind") {
+        case "add": return Color(rgb:0x61d995)
+        case "delete": return Color(rgb:0xff9999)
+        default: return Color(rgb:0x82bcff)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:0) {
+            HStack {
+                Button { open.toggle() } label: {
+                    HStack {
+                        Image(systemName:open ? "chevron.down" : "chevron.right")
+                        Text("本轮改动 · \(files.count) 个文件").bold()
+                    }.frame(maxWidth:.infinity,minHeight:40,alignment:.leading).contentShape(Rectangle())
+                }
+                Button { desktop = true } label: {
+                    Label("差异编辑",systemImage:"rectangle.split.2x1")
+                        .font(.caption).foregroundStyle(Color.muted).frame(minHeight:40)
+                }
+            }.buttonStyle(.plain).padding(.horizontal,12)
+            if open {
+                Divider()
+                ScrollView {
+                    LazyVStack(spacing:0) {
+                        ForEach(files.indices,id:\.self) { i in
+                            let file = files[i]
+                            HStack {
+                                let name = file.string("name")
+                                Text(name.hasSuffix(".cs") ? "C#" : name.hasSuffix(".json") ? "{}" : "≡")
+                                    .foregroundStyle(Color(rgb:0xb9a4ff)).frame(width:18)
+                                Text(verbatim:name).lineLimit(1)
+                                    .truncationMode(.middle).foregroundStyle(color(file))
+                                Text(verbatim:file.string("folder")).lineLimit(1)
+                                    .foregroundStyle(Color.muted).frame(maxWidth:.infinity,alignment:.leading)
+                                    .layoutPriority(-1)
+                                Text("+\(file.integer("added"))").foregroundStyle(Color(rgb:0x8ed6a5))
+                                Text("−\(file.integer("removed"))").foregroundStyle(Color(rgb:0xff9999))
+                            }
+                            .font(.system(size:12,design:.monospaced))
+                            .padding(.horizontal,12).frame(height:29)
+                        }
+                    }
+                }
+                .frame(height:CGFloat(min(files.count,8))*29)
+                .background(Color(rgb:0x2b2d30))
+            }
+        }
+        .font(.footnote).background(Color(rgb:0x242629))
+        .clipShape(RoundedRectangle(cornerRadius:11))
+        .overlay(RoundedRectangle(cornerRadius:11).stroke(Color.rule))
+        .confirmationDialog("在电脑端打开这条聊天，查看或编辑差异。",isPresented:$desktop,titleVisibility:.visible) {
+            Button("复制深度链接") { UIPasteboard.general.string = "codex://threads/"+remote.current }
+        }
+    }
+}
+
 extension Dictionary where Key == String, Value == Any {
     var mediaKey: String { string("key") }
+    fileprivate var isAction: Bool {
+        self["label"] != nil && self["gallery"] == nil && string("label") != "上下文已自动压缩"
+    }
 }
 
 struct MarkdownText: View {
     let source: String
     var links = true
+    var stamp = 0
     @Environment(\.chatSize) private var size
+    @State private var fullTable: Int?
     private enum Block {
-        case paragraph(String), heading(String), code(String), quote(String), table([[String]]), media(String,String), rule
+        case paragraph(String), heading(Int,String), bullets([String]), code(String,String), quote(String)
+        case table([[String]],[Alignment]), media(String,String), rule
     }
 
     private static let media = try! NSRegularExpression(pattern:#"^!\[([^\]\n]*)\]\((#(?:image|video)-\d{1,18}-(?:\d{1,9}|g|u\d{1,5}))\)$"#)
@@ -740,20 +1101,27 @@ struct MarkdownText: View {
         var parts: [Block] = []
         var paragraph: [String] = []
         func flush() {
-            if !paragraph.isEmpty { parts.append(.paragraph(paragraph.joined(separator:"\n"))); paragraph.removeAll() }
+            if !paragraph.isEmpty {
+                parts.append(.paragraph(paragraph.joined(separator:"\n")))
+                paragraph.removeAll()
+            }
         }
         var i = 0
         while i < lines.count {
             let line = lines[i].trimmingCharacters(in:.newlines)
             let trimmed = line.trimmingCharacters(in:.whitespaces)
             i += 1
-            if trimmed.isEmpty { flush(); continue }
+            if trimmed.isEmpty {
+                flush()
+                continue
+            }
             if trimmed.hasPrefix("~~~") || trimmed.hasPrefix("```") {
                 flush()
                 let marker = String(trimmed.prefix(while:{ $0 == trimmed.first }))
                 let start = i
                 while i < lines.count && !lines[i].trimmingCharacters(in:.whitespaces).hasPrefix(marker) { i += 1 }
-                parts.append(.code(lines[start..<i].joined(separator:"\n")))
+                let info = trimmed.dropFirst(marker.count).trimmingCharacters(in:.whitespaces)
+                parts.append(.code(info.isEmpty || info == "text" ? "纯文本" : info,lines[start..<i].joined(separator:"\n")))
                 i += 1
             } else if links, let match = Self.media.firstMatch(in:trimmed,range:NSRange(location:0,length:trimmed.utf16.count)) {
                 flush()
@@ -763,23 +1131,35 @@ struct MarkdownText: View {
                       Self.divider.firstMatch(in:lines[i],range:NSRange(location:0,length:lines[i].utf16.count)) != nil {
                 flush()
                 var rows = [cells(line)]
+                let alignments = cells(lines[i]).map { cell -> Alignment in
+                    if !cell.hasSuffix(":") { return .leading }
+                    return cell.hasPrefix(":") ? .center : .trailing
+                }
                 i += 1
                 while i < lines.count && lines[i].contains("|") {
                     rows.append(cells(lines[i]))
                     i += 1
                 }
-                parts.append(.table(rows))
+                parts.append(.table(rows,alignments))
             } else if trimmed == "---" || trimmed == "***" {
                 flush()
                 parts.append(.rule)
             } else if trimmed.hasPrefix("#"), let split = trimmed.firstIndex(of:" "), trimmed[..<split].allSatisfy({ $0 == "#" }) {
                 flush()
-                parts.append(.heading(String(trimmed[trimmed.index(after:split)...])))
+                parts.append(.heading(trimmed[..<split].count,String(trimmed[trimmed.index(after:split)...])))
             } else if trimmed.hasPrefix("> ") {
                 flush()
                 parts.append(.quote(String(trimmed.dropFirst(2))))
             } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-                paragraph.append(String(line.prefix(while:{ $0.isWhitespace }))+"•  "+String(trimmed.dropFirst(2)))
+                flush()
+                var items = [String(trimmed.dropFirst(2))]
+                while i < lines.count {
+                    let next = lines[i].trimmingCharacters(in:.whitespaces)
+                    guard next.hasPrefix("- ") || next.hasPrefix("* ") || next.hasPrefix("+ ") else { break }
+                    items.append(String(next.dropFirst(2)))
+                    i += 1
+                }
+                parts.append(.bullets(items))
             } else { paragraph.append(line) }
         }
         flush()
@@ -787,55 +1167,146 @@ struct MarkdownText: View {
     }
 
     private func inlineText(_ text: String) -> Text {
-        let rendered = try? AttributedString(markdown:text,options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))
-        return Text(rendered ?? AttributedString(text))
+        guard var rendered = try? AttributedString(markdown:text,options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))
+        else { return Text(verbatim:text) }
+        for run in rendered.runs where run.inlinePresentationIntent?.contains(.code) == true {
+            rendered[run.range].font = Font.system(size:max(12,size*0.86),design:.monospaced)
+            rendered[run.range].backgroundColor = Color(rgb:0x313336)
+        }
+        guard links, rendered.runs.contains(where:{ $0.link != nil }) else { return Text(rendered) }
+        var result = Text("")
+        var prior: URL?
+        for run in rendered.runs {
+            if let url = run.link, url != prior {
+                let image = url.absoluteString.hasPrefix("#image-")
+                let file = url.pathExtension.lowercased() == "json" ? "curlybraces" : "doc"
+                let symbol = image ? "photo" : url.host == nil ? file : "link"
+                result = result + Text(Image(systemName:symbol)).foregroundColor(Color(rgb:0x36acff)) + Text(" ")
+            }
+            result = result + Text(AttributedString(rendered[run.range]))
+            prior = run.link
+        }
+        return result
     }
 
     var body: some View {
-        VStack(alignment:.leading,spacing:13) {
-            ForEach(Array(blocks.enumerated()),id:\.offset) { _,block in
+        let content = blocks
+        return VStack(alignment:.leading,spacing:15) {
+            ForEach(Array(content.enumerated()),id:\.offset) { index,block in
                 switch block {
                 case .media(let key,let label): MediaTile(key:key,label:label).id(key)
-                case .heading(let text): inlineText(text).font(.system(size:size*1.15,weight:.bold))
-                case .paragraph(let text): inlineText(text).lineSpacing(size*0.32)
+                case .heading(let level,let text):
+                    inlineText(text)
+                        .font(.system(size:size*(level == 1 ? 1.43 : level == 2 ? 1.25 : 1.1),weight:.bold))
+                        .padding(.bottom,-7).accessibilityAddTraits(.isHeader)
+                case .paragraph(let text):
+                    let time = stamp > 0 && index == content.count-1 ?
+                        "   " + chatTime(Date(timeIntervalSince1970:TimeInterval(stamp)),weekday:true) : ""
+                    (inlineText(text) + Text(verbatim:time).font(.caption).foregroundColor(.muted))
+                        .lineSpacing(size*0.32)
+                case .bullets(let items):
+                    VStack(alignment:.leading,spacing:4) {
+                        ForEach(items.indices,id:\.self) { i in
+                            HStack(alignment:.firstTextBaseline,spacing:8) {
+                                Text("•").frame(width:14)
+                                inlineText(items[i]).lineSpacing(size*0.32)
+                            }
+                        }
+                    }
                 case .quote(let text):
                     inlineText(text).foregroundStyle(Color.muted).padding(.leading,12)
                         .overlay(alignment:.leading) { Color.muted.frame(width:2) }
-                case .code(let text):
-                    ScrollView(.horizontal) {
-                        Text(verbatim:text).font(.system(size:max(12,size*0.93),design:.monospaced))
-                            .lineSpacing(4).padding(13)
-                    }.background(Color(rgb:0x222222),in:RoundedRectangle(cornerRadius:12))
-                case .table(let rows): table(rows)
-                case .rule: Divider()
+                case .code(let label,let text):
+                    CodeBlock(label:label,text:text)
+                case .table(let rows,let alignments):
+                    table(rows,alignments:alignments)
+                        .contextMenu {
+                            Button("复制表格",systemImage:"doc.on.doc") {
+                                UIPasteboard.general.string = rows.map { $0.joined(separator:"\t") }.joined(separator:"\n")
+                            }
+                            Button("展开表格",systemImage:"arrow.up.left.and.arrow.down.right") { fullTable = index }
+                        }
+                case .rule: Divider().padding(.vertical,10)
                 }
             }
         }
         .frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
         .tint(Color(rgb:0x36acff))
+        .fullScreenCover(isPresented:Binding(get:{ fullTable != nil },set:{ if !$0 { fullTable = nil } })) {
+            if let fullTable, content.indices.contains(fullTable), case .table(let rows,let alignments) = content[fullTable] {
+                MobileSheet(title:"表格",close:"关闭") {
+                    table(rows,alignments:alignments,expanded:true)
+                }.background(Color.panel.ignoresSafeArea())
+            }
+        }
     }
 
-    private func table(_ rows: [[String]]) -> some View {
+    private func table(_ rows: [[String]],alignments: [Alignment],expanded: Bool = false) -> some View {
         let columns = max(1,rows.map(\.count).max() ?? 1)
+        let font = max(12,size*0.86)
+        let measure = UIFont.systemFont(ofSize:font)
+        var widths = Array(repeating:CGFloat(expanded ? 160 : 130),count:columns)
+        for row in rows {
+            for (col,value) in row.enumerated() {
+                let title = (try? AttributedString(markdown:value)).map { String($0.characters) } ?? value
+                let ideal = (title as NSString).size(withAttributes:[.font:measure]).width + (col+1 == columns ? 12 : 24)
+                widths[col] = max(widths[col],min(expanded ? 420 : 260,ideal))
+            }
+        }
+        let total = widths.reduce(0,+)
+        let minimum = expanded ? total : CGFloat(columns)*110
+        let fractions = widths.map { $0/total }
         return ScrollView(.horizontal) {
             Grid(alignment:.leading,horizontalSpacing:0,verticalSpacing:0) {
                 ForEach(rows.indices,id:\.self) { row in
                     GridRow {
                         ForEach(rows[row].indices,id:\.self) { col in
                             inlineText(rows[row][col])
-                                .font(.system(size:max(12,size*0.93),weight:row == 0 ? .bold : .regular))
-                                .padding(.horizontal,11).padding(.vertical,9)
-                                .frame(maxWidth:.infinity,alignment:.leading)
-                                .containerRelativeFrame(.horizontal) { width,_ in max(100,width/CGFloat(columns)) }
-                                .overlay(alignment:.leading) { if col > 0 { Color.rule.frame(width:0.7) } }
+                                .font(.system(size:font,weight:row == 0 ? .bold : .regular))
+                                .lineSpacing(font*0.45)
+                                .padding(.trailing,col+1 == columns ? 0 : 16)
+                                .padding(.vertical,row == 0 ? 7 : 10)
+                                .frame(maxWidth:.infinity,minHeight:row == 0 ? 30 : 41,
+                                       alignment:alignments.indices.contains(col) ? alignments[col] : .leading)
+                                .containerRelativeFrame(.horizontal) { width,_ in max(minimum,width)*fractions[col] }
                         }
                     }
-                    if row+1 < rows.count { Divider().gridCellUnsizedAxes(.horizontal) }
+                    if row+1 < rows.count {
+                        Color(rgb:row == 0 ? 0x3d3f42 : 0x25272a).frame(height:1).gridCellUnsizedAxes(.horizontal)
+                    }
                 }
             }
-        }.background(Color(rgb:0x242424),in:RoundedRectangle(cornerRadius:14))
-            .clipShape(RoundedRectangle(cornerRadius:14))
-            .overlay(RoundedRectangle(cornerRadius:14).stroke(Color.rule))
+        }
+    }
+}
+
+private struct CodeBlock: View {
+    let label: String
+    let text: String
+    @State private var wrapped = false
+    @Environment(\.chatSize) private var size
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:4) {
+            HStack(spacing:0) {
+                Label(label,systemImage:"chevron.left.forwardslash.chevron.right").font(.footnote)
+                Spacer()
+                Button { wrapped.toggle() } label: {
+                    Image(systemName:"return").frame(width:36,height:36)
+                }.accessibilityLabel(wrapped ? "停用自动换行" : "启用自动换行")
+                Button { UIPasteboard.general.string = text } label: {
+                    Image(systemName:"doc.on.doc").frame(width:36,height:36)
+                }.accessibilityLabel("复制代码")
+            }.buttonStyle(.plain).padding(.top,6).padding(.leading,20).padding(.trailing,7)
+            let code = Text(verbatim:text).font(.system(size:max(12,size*0.86),design:.monospaced))
+                .lineSpacing(5).padding(.horizontal,20).padding(.bottom,16).textSelection(.enabled)
+            if wrapped { code }
+            else {
+                ScrollView(.horizontal) { code }
+            }
+        }
+        .background(Color(rgb:0x282a2d),in:RoundedRectangle(cornerRadius:18))
+        .overlay(RoundedRectangle(cornerRadius:18).stroke(Color(rgb:0x303235)))
     }
 }
 
@@ -1075,12 +1546,17 @@ private struct FilePicker: UIViewControllerRepresentable {
 private struct MediaTile: View {
     let key: String
     let label: String
+    var compact = false
     @EnvironmentObject private var remote: Remote
     @Environment(\.scenePhase) private var phase
     @StateObject private var thumb = MediaLoad()
     @State private var presented = false
     @State private var visible = false
     private var video: Bool { key.hasPrefix("#video-") }
+    private var compactWidth: CGFloat {
+        guard let image = thumb.image else { return 108 }
+        return max(40,82*image.size.width/image.size.height)
+    }
     private func refresh() {
         if video { return }
         if visible && phase == .active { thumb.start(remote,key:key,preview:true) }
@@ -1091,10 +1567,13 @@ private struct MediaTile: View {
             Group {
                 if video { Label(label.isEmpty ? "播放视频" : label, systemImage:"play.circle.fill").padding() }
                 else if let photo = thumb.image { Image(uiImage:photo).resizable().scaledToFit() }
-                else if !thumb.error.isEmpty { Text(thumb.error) }
+                else if !thumb.error.isEmpty { Text(compact ? "重试" : thumb.error) }
                 else { ProgressView() }
-            }.frame(maxWidth:.infinity).frame(height:video ? 64 : 210)
-                .background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:14))
+            }
+            .frame(width:compact ? compactWidth : nil,height:compact ? 82 : video ? 64 : 210)
+            .frame(maxWidth:compact ? nil : .infinity)
+            .background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:10))
+            .clipShape(RoundedRectangle(cornerRadius:10))
         }
         .accessibilityLabel((video ? "播放视频：" : "查看图片：")+label)
         .onScrollVisibilityChange(threshold:0.01) { value in visible = value; refresh() }
