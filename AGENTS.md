@@ -6,8 +6,14 @@
 
 1. 开工前检查分支、暂存区和工作区。直接修改原工程，保留其他任务的改动；同一文件有混合修改时，只暂存本次的片段。
 2. 按下文验证改动，检查待提交的文件清单和完整差异，运行 `git diff --cached --check`。这是公开仓库，不提交配对码、私钥、签名材料、真实聊天、原始日志、本机配置或构建产物。
-3. 确认当前分支是 `main`，`origin` 指向 `Difficulty-in-naming/CodexRemote`，待推送历史只包含本次提交。用中文概括改动，提交后执行 `git push origin main`。若目标不符、存在无关提交或远端分叉，保留现场并说明阻塞原因，禁止强推。
+3. 确认当前分支是 `main`，`origin` 指向 `Difficulty-in-naming/CodexRemote`，待推送到 `main` 的历史只包含本次提交。用中文概括改动并提交。iOS 按下节构建并推送，其他改动执行 `git push origin main`。若目标不符、存在无关提交或远端分叉，保留现场并说明阻塞原因，禁止强推。
 4. 用 `git ls-remote origin refs/heads/main` 回读远端，与本次提交核对。交付时给出提交链接和验证结果。推送会触发 GitHub Actions 构建；只有明确要求发布时才打标签、签名或创建 Release。
+
+## iOS 构建与推送
+
+1. 修改 `ios/` 或明确要求构建 iOS 时，构建和 GitHub 推送都在美国 Mac 上执行。跨机使用 SSH 别名 `美国Mac`，沿用已绑定的原工程。开工和推送前执行 `git fetch origin`，核对 `origin/main` 和 `origin/codex/ai`。
+2. 确认检出的就是待推送提交，用 Xcode 构建 `ios/CodexRemote.xcodeproj` 的 `CodexRemote` 方案，使用 Release 配置和真机 SDK（`iphoneos`）。GitHub Actions 的模拟器编译只作补充。美国 Mac 不可用或验证失败时，停止推送并说明原因。
+3. 验证通过后在美国 Mac 执行 `git push --atomic origin HEAD:refs/heads/main HEAD:refs/heads/codex/ai`，再用 `git ls-remote origin refs/heads/main refs/heads/codex/ai` 确认两支都指向构建通过的提交。
 
 ## 开发和验证
 
